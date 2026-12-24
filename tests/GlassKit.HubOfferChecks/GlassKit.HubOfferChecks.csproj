@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><PlatformTarget>x64</PlatformTarget></PropertyGroup>
+  <ItemGroup><Compile Include="../../src/GlassKit.Hub/Packages.cs" Link="Packages.cs" /><Compile Include="../../src/GlassKit.Hub/OfferCatalog.cs" Link="OfferCatalog.cs" Condition="Exists('../../src/GlassKit.Hub/OfferCatalog.cs')" /></ItemGroup>
+</Project>

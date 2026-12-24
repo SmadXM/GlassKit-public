@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <PlatformTarget>x64</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <UseWPF>true</UseWPF>
+    <Version>0.4.27</Version>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>GlassDock.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../GlassKit.Audio/Engine.cs;../GlassKit.Audio/Contracts.cs;../GlassKit.Audio/AppRouting.cs" />
+    <Compile Include="../CenterLink.cs" Link="CenterLink.cs" />
+    <Compile Include="../ModuleControl.cs" Link="ModuleControl.cs" />
+    <ProjectReference Include="../GlassKit.Rendering.Interop/GlassKit.Rendering.Interop.csproj"/>
+    <ProjectReference Include="../GlassKit.Design/GlassKit.Design.csproj"/>
+  </ItemGroup>
+</Project>

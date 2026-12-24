@@ -1,0 +1,70 @@
+{
+  "name": "Windows preview build (manual)",
+  "on": {
+    "workflow_dispatch": {
+      "inputs": {
+        "upload_preview": {
+          "description": "Keep the verified public-format CI ZIP for 7 days (private repository only)",
+          "required": false,
+          "default": false,
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "jobs": {
+    "build-preview": {
+      "runs-on": "windows-2025",
+      "timeout-minutes": 30,
+      "defaults": {
+        "run": {
+          "shell": "pwsh"
+        }
+      },
+      "steps": [
+        {
+          "name": "Checkout selected revision",
+          "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Setup .NET 10 SDK",
+          "uses": "actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73",
+          "with": {
+            "dotnet-version": "10.0.x",
+            "dotnet-quality": "ga"
+          }
+        },
+        {
+          "name": "Setup Python x64",
+          "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+          "with": {
+            "python-version": "3.12",
+            "architecture": "x64"
+          }
+        },
+        {
+          "name": "Build and verify PublicPreview15 (no live desktop acceptance)",
+          "run": "./tools/CiPreview15.ps1"
+        },
+        {
+          "name": "Retain verified private preview artifact",
+          "if": "${{ success() && inputs.upload_preview && github.event.repository.private }}",
+          "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "with": {
+            "name": "GlassKit-0.9.15-public-preview-CI-only-${{ github.run_id }}-${{ github.run_attempt }}",
+            "path": "artifacts/public-preview15-acceptance/GlassKit-0.9.15-preview-win-x64-public.zip\nartifacts/public-preview15-acceptance/GlassKit-0.9.15-preview-win-x64-public.zip.sha256\nartifacts/public-preview15-acceptance/CI-STATUS.md",
+            "if-no-files-found": "error",
+            "retention-days": 7,
+            "compression-level": 0
+          }
+        }
+      ]
+    }
+  }
+}

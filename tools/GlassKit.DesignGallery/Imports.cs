@@ -1,0 +1,10 @@
+global using System.Windows;
+global using System.Windows.Controls;
+global using System.Windows.Media;
+global using System.Windows.Media.Imaging;
+global using System.Windows.Input;
+global using System.IO;
+global using GlassKit.Core;
+global using GlassKit.Design;
+global using static GlassKit.Design.Kit;
+global using System.Windows.Threading;

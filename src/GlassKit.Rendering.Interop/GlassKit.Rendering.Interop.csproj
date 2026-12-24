@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <NativeDir>$(MSBuildProjectDirectory)\..\GlassKit.Rendering.Native</NativeDir>
+    <NativeOut>$(MSBuildProjectDirectory)\obj\$(Configuration)\native</NativeOut>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(NativeOut)\GlassKit.Rendering.Native.dll" Link="GlassKit.Rendering.Native.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="BuildNative" BeforeTargets="PrepareForBuild" Inputs="$(NativeDir)\Panel.cpp;$(NativeDir)\Paint.h;$(NativeDir)\Build.ps1" Outputs="$(NativeOut)\GlassKit.Rendering.Native.dll">
+    <MakeDir Directories="$(NativeOut)" />
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(NativeDir)\Build.ps1&quot; -Output &quot;$(NativeOut)&quot; -Configuration &quot;$(Configuration)&quot;" />
+  </Target>
+</Project>

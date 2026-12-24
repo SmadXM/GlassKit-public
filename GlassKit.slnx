@@ -1,0 +1,26 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/GlassKit.ControlCenter/GlassKit.ControlCenter.csproj" />
+    <Project Path="src/GlassKit.Clipboard/GlassKit.Clipboard.csproj" />
+    <Project Path="src/GlassKit.Look/GlassKit.Look.csproj" />
+    <Project Path="src/GlassKit.Workspace/GlassKit.Workspace.csproj" />
+    <Project Path="src/GlassKit.Drop/GlassKit.Drop.csproj" />
+    <Project Path="src/GlassKit.Dock/GlassKit.Dock.csproj" />
+    <Project Path="src/GlassKit.Audio/GlassKit.Audio.csproj" />
+    <Project Path="src/GlassKit.Core/GlassKit.Core.csproj" />
+    <Project Path="src/GlassKit.Design/GlassKit.Design.csproj" />
+    <Project Path="src/GlassKit.Hub/GlassKit.Hub.csproj" />
+    <Project Path="src/GlassKit.Rendering.Interop/GlassKit.Rendering.Interop.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/GlassKit.Checks/GlassKit.Checks.csproj" />
+  </Folder>
+  <Folder Name="/tests/Audio03/">
+    <Project Path="tests/Audio03/GlassKit.AudioChecks.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/GlassKit.AudioDemo/GlassKit.AudioDemo.csproj" />
+    <Project Path="tools/GlassKit.DesignGallery/GlassKit.DesignGallery.csproj" />
+    <Project Path="tools/GlassKit.NativePrototype/GlassKit.NativePrototype.csproj" />
+  </Folder>
+</Solution>
