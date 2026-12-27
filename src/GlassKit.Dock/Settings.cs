@@ -11,10 +11,25 @@ sealed partial class Settings : IDisposable
     Application? app;
     Window? window;
     TextBlock? connection;
-    static string Status(bool connected)=>connected?"Glass Audio подключён":"Glass Audio не подключён";
-    public void Connection(bool connected)=>app?.Dispatcher.BeginInvoke(()=>{
-        if(connection!=null)connection.Text=Status(connected);
-    });
+    volatile string? issue;
+    string Status(bool connected){
+        var health=connected?"Glass Audio подключён":"Glass Audio не подключён · запустите совместимую версию";
+        return issue is {} text?health+" · "+text:health;
+    }
+    int isConnected;
+    public void Delivery(AudioDelivery result){
+        if(result==AudioDelivery.Superseded)return;
+        var text=result switch{
+            AudioDelivery.Rejected=>"Команда отклонена",AudioDelivery.Busy=>"Очередь заполнена, повторите действие",
+            AudioDelivery.Unconfirmed=>"Результат не подтверждён",AudioDelivery.Disconnected=>"Команда не отправлена",_=>null};
+        if(issue==text)return;
+        issue=text;
+        app?.Dispatcher.BeginInvoke(()=>{if(connection!=null)connection.Text=Status(Volatile.Read(ref isConnected)!=0);});
+    }
+    public void Connection(bool connected){
+        Volatile.Write(ref isConnected,connected?1:0);
+        app?.Dispatcher.BeginInvoke(()=>{if(connection!=null)connection.Text=Status(Volatile.Read(ref isConnected)!=0);});
+    }
     const string Run=@"Software\Microsoft\Windows\CurrentVersion\Run";
     [DllImport("dwmapi")] static extern int DwmSetWindowAttribute(nint h,int attr,in int value,int size);
     [DllImport("dwmapi")] static extern int DwmExtendFrameIntoClientArea(nint hwnd,in Margins margins);
@@ -30,7 +45,7 @@ sealed partial class Settings : IDisposable
             thread.SetApartmentState(ApartmentState.STA);thread.Start();ready.Wait();
         }
     }
-    public void Show(Options original,bool connected,Action<Options> apply,Action quit){
+    public void Show(Options original,bool connected,Func<Options,Options,Task<bool>> apply,Action quit){
         EnsureApplication();
         app!.Dispatcher.BeginInvoke(()=>{
             if(window?.IsVisible==true){window.Activate();return;}
@@ -59,7 +74,7 @@ sealed partial class Settings : IDisposable
                     Array.IndexOf(choices,value),i=>changed(choices[i])));
             }
             var cmd="\""+Environment.ProcessPath+"\"";
-            bool start=Registry.GetValue(@"HKEY_CURRENT_USER\"+Run,"GlassDock",null) as string==cmd;
+            bool start=StartupRegistration.Owned("Dock",cmd);
             bool initial=start;
             Section("Общие",Toggle("Запускать при входе",start,x=>start=x));
             Section("Внешний вид",
@@ -75,12 +90,7 @@ sealed partial class Settings : IDisposable
                 Choice("Задержка появления",[150,250,350,450,600,800],opts.Delay,x=>opts=opts with{Delay=x}," мс"));
             var pins=opts.Pins.ToList();
             var list=new StackPanel();
-            void ListPins(){
-                list.Children.Clear();
-                foreach(var pin in pins){
-                    list.Children.Add(Field(pin.Name,kit.Button("Открепить",()=>{pins.Remove(pin);ListPins();}),116));list.Children.Add(Gap(5));
-                }
-            }
+            void ListPins()=>BuildPinRows(kit,pins,list);
             ListPins();
             var excluded=new TextBox{Text=string.Join(", ",opts.Excluded),Background=kit.Inset,Foreground=kit.Text,
                 BorderBrush=kit.Edge,Padding=new Thickness(8),FontSize=14};
@@ -96,7 +106,8 @@ sealed partial class Settings : IDisposable
                 }
                 ListPins();
             }),kit.Label("Скрыть незакреплённые · имена .exe через запятую",12,kit.Secondary),excluded);
-            string originalPoint=WidgetOptions.Load(SharedLook.Root).Point??opts.WeatherPoint;
+            var widgetOriginal=WidgetOptions.Load(SharedLook.Root);
+            string originalPoint=widgetOriginal.Point??opts.WeatherPoint;
             var location=new TextBox{Text=originalPoint,MaxLength=32,Background=kit.Inset,Foreground=kit.Text,
                 BorderBrush=kit.Edge,Padding=new Thickness(8),FontSize=14};
             Section("Погода · Open-Meteo",
@@ -108,27 +119,36 @@ sealed partial class Settings : IDisposable
                 Toggle("Интеграция Glass Audio с Dock",opts.Audio,x=>opts=opts with{Audio=x}),
                 Toggle("Громкость колёсиком над значком",opts.Wheel,x=>opts=opts with{Wheel=x}),
                 Toggle("Индикатор аудиоактивности",opts.Indicators,x=>opts=opts with{Indicators=x}));
-            var actions=Row((130,kit.Button("Выйти из Dock",()=>{w.Hide();quit();})),(0,Gap(0)),(100,kit.Button("Отмена",w.Hide)),
-                (10,Gap(0)),(132,kit.Button("Применить",()=>{
+            bool saving=false;
+            var actions=Row((130,kit.Button("Выйти из Dock",()=>{w.Hide();quit();})), (0,Gap(0)),(100,kit.Button("Отмена",w.Hide)),
+                (10,Gap(0)),(132,kit.Button("Применить",async ()=>{
+                    if(saving)return;
+                    saving=true;
+                    try{
                     string point=location.Text.Trim();
                     if(point.Length>0&&Forecast.Url(point)==null){
                         MessageBox.Show(w,"Укажите широту от −90 до 90 и долготу от −180 до 180 через запятую. Дробная часть отделяется точкой.");return;
                     }
+                    if(start!=initial&&!StartupRegistration.CanChange("Dock",cmd)){
+                        MessageBox.Show(w,"Для автозапуска уже выбран другой экземпляр. Отключите его в настройках модуля.");return;
+                    }
+                    if(point!=originalPoint)opts=opts with{WeatherPoint=point};
+                    if(!await apply(original,opts with{Pins=pins.ToArray(),Excluded=excluded.Text.Split(',',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries)})){
+                        MessageBox.Show(w,"Не удалось сохранить параметры: профиль изменился или недоступен. Откройте настройки заново.");return;
+                    }
                     if(point!=originalPoint){
                         try{
-                            (WidgetOptions.Load(SharedLook.Root) with{Point=point,City=""}).Save(SharedLook.Root);
+                            (widgetOriginal with{Point=point,City=""}).Save(SharedLook.Root,widgetOriginal);
                             CenterLink.Signal(CenterLink.WidgetChange);
-                        }catch(Exception){MessageBox.Show(w,"Не удалось сохранить координаты");return;}
+                        }catch(Exception){MessageBox.Show(w,"Параметры Dock сохранены, координаты изменились в другом окне или недоступны.");return;}
                     }
-                    opts=opts with{WeatherPoint=point};
                     if(start!=initial){
                         try{
-                            using var k=Registry.CurrentUser.CreateSubKey(Run);
-                            if(start)k.SetValue("GlassDock",cmd);else if(k.GetValue("GlassDock") as string==cmd)k.DeleteValue("GlassDock",false);
-                        }catch(Exception){MessageBox.Show(w,"Не удалось изменить автозапуск.");return;}
+                            StartupRegistration.Change("Dock",cmd,start);
+                        }catch(Exception e){MessageBox.Show(w,"Параметры Dock сохранены. Автозапуск: "+e.Message);return;}
                     }
-                    apply(opts with{Pins=pins.ToArray(),Excluded=excluded.Text.Split(',',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries)});
                     w.Hide();
+                    }finally{saving=false;}
                 },"Primary")));
             actions.Margin=new Thickness(24,10,24,15);DockPanel.SetDock(actions,System.Windows.Controls.Dock.Bottom);
             w.Content=new DockPanel{Children={actions,kit.ScrollChrome(new ScrollViewer{Content=pane,VerticalScrollBarVisibility=ScrollBarVisibility.Auto})}};

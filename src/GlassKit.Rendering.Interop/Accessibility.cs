@@ -12,6 +12,36 @@ public abstract partial class Panel
     [LibraryImport("user32")] private static partial int GetWindowRect(nint h, out Bounds rect);
     [StructLayout(LayoutKind.Sequential)] private struct Bounds { public int Left, Top, Right, Bottom; }
     private Peer? root;
+    // Only keyed app tiles allocate tokens; unkeyed controls preserve their
+    // existing AutomationId/runtime IDs and message protocol.
+    private readonly object automationLock=new();
+    private Dictionary<string,int>? automationTokens;
+    private int nextAutomationToken;
+    private int AutomationToken(string key){
+        lock(automationLock){
+            automationTokens??=new(StringComparer.OrdinalIgnoreCase);
+            if(!automationTokens.TryGetValue(key,out int token))
+                automationTokens.Add(key,token=++nextAutomationToken);
+            return token;
+        }
+    }
+    private Control? FindAutomation(int id,string? key){
+        if(key==null)return Find(id) is { AutomationKey:null } unkeyed?unkeyed:null;
+        Control? match=null;
+        foreach(var c in Controls)if(string.Equals(c.AutomationKey,key,StringComparison.OrdinalIgnoreCase)){
+            if(match!=null)return null; // ambiguous semantic identity: refuse, never guess
+            match=c;
+        }
+        return match;
+    }
+    private bool AcceptAutomationAction(int id,int token){
+        if(Find(id) is not { Enabled:true } item)return false;
+        if(item.AutomationKey is not {} key)return token==0;
+        return token!=0&&AutomationToken(key)==token&&FindAutomation(id,key)?.Id==id;
+    }
+    private static bool SameAutomationChild(Control first,Control second)=>
+        first.AutomationKey is {} key?string.Equals(key,second.AutomationKey,StringComparison.OrdinalIgnoreCase):
+        second.AutomationKey==null&&first.Id==second.Id;
     [MethodImpl(MethodImplOptions.NoInlining)]
     private nint Automation(nint a, nint b) => AutomationInteropProvider.ReturnRawElementProvider(hwnd, a, b, root ??= new(this, -1));
 
@@ -28,12 +58,13 @@ public abstract partial class Panel
         if (!AutomationInteropProvider.ClientsAreListening) return;
         if (!ReferenceEquals(previous, Controls))
         {
-            if (!previous.Select(c => c.Id).SequenceEqual(Controls.Select(c => c.Id)))
+            var current=Controls;
+            if (previous.Length!=current.Length||!previous.Zip(current).All(p=>SameAutomationChild(p.First,p.Second)))
                 AutomationInteropProvider.RaiseStructureChangedEvent(root!, new StructureChangedEventArgs(StructureChangeType.ChildrenInvalidated, [AutomationInteropProvider.AppendRuntimeId, 0]));
             foreach (var before in previous)
             {
-                if (Find(before.Id) is not { } after || before == after) continue;
-                Peer peer = new(this, after.Id);
+                if (FindAutomation(before.Id,before.AutomationKey) is not { } after || before == after) continue;
+                Peer peer = new(this,after.Id,after.AutomationKey);
                 void Raise(AutomationProperty property, object from, object to)
                 {
                     if (!Equals(from, to)) AutomationInteropProvider.RaiseAutomationPropertyChangedEvent(peer, new(property, from, to));
@@ -51,19 +82,27 @@ public abstract partial class Panel
         if (Focus != oldFocus && Focus >= 0)
         {
             var evt = AutomationElementIdentifiers.AutomationFocusChangedEvent;
-            AutomationInteropProvider.RaiseAutomationEvent(evt, new Peer(this, Focus), new AutomationEventArgs(evt));
+            if(Find(Focus) is {} focused)AutomationInteropProvider.RaiseAutomationEvent(evt,new Peer(this,focused.Id,focused.AutomationKey),new AutomationEventArgs(evt));
         }
     }
 
     [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
-    private sealed class Peer(Panel panel, int id) : IRawElementProviderFragmentRoot, IInvokeProvider, IToggleProvider, IRangeValueProvider, IExpandCollapseProvider
+    private sealed class Peer : IRawElementProviderFragmentRoot, IInvokeProvider, IToggleProvider, IRangeValueProvider, IExpandCollapseProvider
     {
+        private readonly Panel panel;
+        private readonly int id,token;
+        private readonly string? key;
+        public Peer(Panel panel,int id):this(panel,id,id<0?null:panel.Find(id)?.AutomationKey){}
+        public Peer(Panel panel,int id,string? key){
+            this.panel=panel;this.id=id;this.key=key;
+            token=key==null?0:panel.AutomationToken(key);
+        }
         private bool Root => id < 0;
-        private Control? Item => Root ? null : panel.Find(id);
+        private Control? Item => Root ? null : panel.FindAutomation(id,key);
         private Peer? Child(int index)
         {
             var list = panel.Controls;
-            return index >= 0 && index < list.Length ? new(panel, list[index].Id) : null;
+            return index>=0&&index<list.Length?new(panel,list[index].Id,list[index].AutomationKey):null;
         }
         public ProviderOptions ProviderOptions => ProviderOptions.ServerSideProvider;
         public IRawElementProviderSimple? HostRawElementProvider => Root ? AutomationInteropProvider.HostProviderFromHandle(panel.hwnd) : null;
@@ -82,10 +121,10 @@ public abstract partial class Panel
             {
                 30003 => Root ? 50033 : c?.Role switch { Role.Slider => 50015, Role.Dropdown => 50003, Role.Toggle => 50002, _ => 50000 },
                 30005 => Root ? (panel.SurfaceKind==0?"Glass Audio":"Glass Dock") : c?.Name,
-                30008 => !Root && panel.Focus == id,
+                30008 => c!=null && panel.Focus == c.Id,
                 30009 => !Root && c?.Enabled == true,
                 30010 => Root || c?.Enabled == true,
-                30011 => "GlassKit" + id,
+                30011 => token==0?"GlassKit"+id:"GlassKitApp"+token,
                 30013 => c?.Name,
                 30016 or 30017 => true,
                 _ => null
@@ -105,7 +144,8 @@ public abstract partial class Panel
         public IRawElementProviderFragmentRoot FragmentRoot => panel.root!;
         public IRawElementProviderFragment? Navigate(NavigateDirection dir)
         {
-            int index = Array.FindIndex(panel.Controls, c => c.Id == id);
+            var current=Item;
+            int index = current==null?-1:Array.FindIndex(panel.Controls, c => c.Id == current.Id&&SameAutomationChild(c,current));
             return dir switch
             {
                 NavigateDirection.Parent when !Root => panel.root,
@@ -116,17 +156,21 @@ public abstract partial class Panel
                 _ => null
             };
         }
-        public int[]? GetRuntimeId() => Root ? null : [AutomationInteropProvider.AppendRuntimeId, id];
+        public int[]? GetRuntimeId() => Root?null:token==0?[AutomationInteropProvider.AppendRuntimeId,id]:[AutomationInteropProvider.AppendRuntimeId,0x474b,token];
         public IRawElementProviderSimple[]? GetEmbeddedFragmentRoots() => null;
         public IRawElementProviderFragment? ElementProviderFromPoint(double x, double y)
         {
             for (int i = 0; Child(i) is { } p; i++) if (p.BoundingRectangle.Contains(x, y)) return p;
             return this;
         }
-        public IRawElementProviderFragment? GetFocus() => panel.Focus < 0 ? null : new Peer(panel, panel.Focus);
+        public IRawElementProviderFragment? GetFocus()=>panel.Find(panel.Focus) is {} focused?new Peer(panel,focused.Id,focused.AutomationKey):null;
         private void Act(int value)
         {
-            if (Item?.Enabled != true || SendMessage(panel.hwnd, 0x8014, id, value) == 0) throw new ElementNotEnabledException();
+            if (Item is not { Enabled:true } current)throw new ElementNotEnabledException();
+            // The slot can change between this COM callback and the receiving STA.
+            // Send a stable token with the current slot; dispatch rechecks both.
+            nint request=unchecked((nint)(((long)(uint)token<<32)|(uint)current.Id));
+            if(SendMessage(panel.hwnd,0x8014,request,value)==0)throw new ElementNotEnabledException();
         }
         public void SetFocus() => Act(-2);
         public void Invoke() => Act(-1);

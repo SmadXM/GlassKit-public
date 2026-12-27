@@ -1,4 +1,6 @@
-﻿# GlassKit Setup preview (Windows 11 x64)
+> Legacy installer source retained for reference (0.9.15). Not validated for the 0.9.28 preview; use the complete portable ZIP.
+
+# GlassKit Setup preview (Windows 11 x64)
 
 **До проверки на чистой Windows это установочный preview, не готовый публичный релиз.** Inno Setup 7.1.1 получен из официального WinGet `JRSoftware.InnoSetup.7` (x64, current user); компилятор подписан Pyrsys B.V. Официальные [загрузки](https://jrsoftware.org/inno-setup/downloads) и [лицензия](https://jrsoftware.org/files/is/license.txt). Код GlassKit не включает и не перераспространяет IDE/компилятор. Setup использует стандартный Inno bootstrapper. Отдельный lifecycle helper на встроенном .NET Framework x64 не требует скачивания .NET SDK, runtime pack или администраторских прав на компьютере пользователя.
 

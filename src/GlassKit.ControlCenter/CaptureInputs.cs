@@ -40,7 +40,7 @@ sealed partial class Center{
         panel.Children.Add(kit.Label("Устройство ввода Windows",14,null,600));panel.Children.Add(Gap(5));
         foreach(var item in inputs.Devices){
             bool chosen=item.Id==inputs.Current;
-            panel.Children.Add(Entry("\uE720",item.Name,()=>PickInput(item),chosen?"По умолчанию":"Выбрать для обычных приложений",chosen));
+            panel.Children.Add(StableAction(Entry("\uE720",item.Name,()=>PickInput(item),chosen?"По умолчанию":"Выбрать для обычных приложений",chosen),"input:"+item.Id));
         }
         if(inputs.Devices.Length==0)panel.Children.Add(kit.Label(inputsLoading?"Проверяем входы…":"Нет активных устройств ввода",13,kit.Secondary));
         panel.Children.Add(Gap(8));panel.Children.Add(Entry("\uE72C","Обновить список",LoadInputs));
@@ -48,13 +48,13 @@ sealed partial class Center{
     }
     async void LoadInputs(){
         if(reviewMode)return;
-        int token=epoch,pass=++inputRequest;inputsLoading=true;Render();
+        int token=epoch,pass=++inputRequest;inputsLoading=true;Refresh();
         try{
             var value=await Task.Run(CaptureInputs.Read);
             if(epoch==token&&page=="input"&&pass==inputRequest)inputs=value;
         }catch(Exception e) when(e is COMException or UnauthorizedAccessException or InvalidCastException){
             if(epoch==token&&page=="input"&&pass==inputRequest){inputs=new([],"");warning="Не удалось перечислить микрофоны. Откройте параметры звука Windows.";}
-        }finally{if(epoch==token&&page=="input"&&pass==inputRequest){inputsLoading=false;Render();}}
+        }finally{if(epoch==token&&page=="input"&&pass==inputRequest){inputsLoading=false;Refresh();}}
     }
     async void PickInput(CaptureInputs.Device choice){
         if(reviewMode||choice.Id==inputs.Current||!inputs.Devices.Contains(choice))return;

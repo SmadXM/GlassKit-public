@@ -18,28 +18,34 @@ namespace GlassKit.ControlCenter;
 sealed partial class Center:Window
 {
     [STAThread] static void Main(string[] args){
+        if(args is ["--review-control-layouts",var layoutDirectory]){Environment.ExitCode=ReviewControlLayouts(layoutDirectory);return;}
         if(args is ["--review-inbox-open",var inboxDirectory]){ReviewInboxOpenOnly(inboxDirectory);return;}
+        if(args is ["--review-inbox-lifetime",var lifetimeDirectory]){ReviewInboxLifetimeOnly(lifetimeDirectory);return;}
         if(args is ["--review-opening",var openingDirectory]){ReviewOpeningOnly(openingDirectory);return;}
         if(args is ["--review-panels",var directory]){ReviewPanels(directory);return;}
         if(args is ["--review-pearl",var pearlDirectory]){ReviewPanels(pearlDirectory,Theme.Light);return;}
         if(args is ["--review-input-inventory",var report]){CaptureInputs.ReportCount(report);return;}
         if(args is ["--review-media-inventory",var transportReport]){Task.Run(()=>ReportMedia(transportReport)).GetAwaiter().GetResult();return;}
+        if(args is ["--review-bluetooth",var bluetoothReport]){Environment.ExitCode=ReviewBluetooth(bluetoothReport);return;}
+        bool bluetooth=args.Contains("--bluetooth");
+        using var bluetoothSignal=new EventWaitHandle(false,EventResetMode.AutoReset,CenterLink.Bluetooth);
         bool widgets=args.Contains("--widgets");
         using var widgetSignal=new EventWaitHandle(false,EventResetMode.AutoReset,CenterLink.Widgets);
         bool notifications=args.Contains("--notifications");
         using var notices=new EventWaitHandle(false,EventResetMode.AutoReset,CenterLink.Notices);
         using var toggle=new EventWaitHandle(false,EventResetMode.AutoReset,CenterLink.Toggle,out bool first);
-        if(!first){(widgets?widgetSignal:notifications?notices:toggle).Set();return;}
+        if(!first){(bluetooth?bluetoothSignal:widgets?widgetSignal:notifications?notices:toggle).Set();return;}
         using var dismiss=new EventWaitHandle(false,EventResetMode.AutoReset,CenterLink.Dismiss);
         var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
         app.Resources.MergedDictionaries.Add(new ResourceDictionary{Source=new Uri("/GlassKit.Design;component/Controls.xaml",UriKind.Relative)});
         var window=new Center();
+        var bt=ThreadPool.RegisterWaitForSingleObject(bluetoothSignal,(_,_)=>window.Dispatcher.BeginInvoke(()=>window.Toggle(false,false,true)),null,-1,false);
         var showWidgets=ThreadPool.RegisterWaitForSingleObject(widgetSignal,(_,_)=>window.Dispatcher.BeginInvoke(()=>window.Toggle(false,true)),null,-1,false);
         var inbox=ThreadPool.RegisterWaitForSingleObject(notices,(_,_)=>window.Dispatcher.BeginInvoke(()=>window.Toggle(true)),null,-1,false);
         var open=ThreadPool.RegisterWaitForSingleObject(toggle,(_,_)=>window.Dispatcher.BeginInvoke(()=>window.Toggle(false)),null,-1,false);
         var close=ThreadPool.RegisterWaitForSingleObject(dismiss,(_,_)=>window.Dispatcher.BeginInvoke(()=>window.HidePanel(true)),null,-1,false);
-        app.Startup+=(_,_)=>window.Toggle(notifications,widgets);
-        try{app.Run();}finally{showWidgets.Unregister(null);inbox.Unregister(null);open.Unregister(null);close.Unregister(null);window.HidePanel(true);}
+        app.Startup+=(_,_)=>window.Toggle(notifications,widgets,bluetooth);
+        try{app.Run();}finally{bt.Unregister(null);showWidgets.Unregister(null);inbox.Unregister(null);open.Unregister(null);close.Unregister(null);window.HidePanel(true);}
     }
 
     [StructLayout(LayoutKind.Sequential)] struct Bounds{public int L,T,R,B;}
@@ -100,6 +106,7 @@ sealed partial class Center:Window
         widgets&&editor?BackStep.EndEdit:widgets&&widget.Length>0?BackStep.WidgetHome:
         inbox&&hasExpanded?BackStep.CollapseNotice:!widgets&&!inbox&&current.Length>0?BackStep.Home:BackStep.Close;
     void Back(){
+        if(inNotifications&&CloseCalendarPicker())return;
         if(MacMode&&inNotifications&&BackMacShelf())return;
         switch(BackTarget(inWidgets,editing,detail,inNotifications,expanded.Count!=0,page)){
             case BackStep.Home:Go("");break;
@@ -247,7 +254,11 @@ sealed partial class Center:Window
     double dockHeight=52;
     readonly Grid viewport=new();
     bool inNotifications,inWidgets;
-    void Toggle(bool notifications,bool widgets=false){
+    void Toggle(bool notifications,bool widgets=false,bool bluetooth=false){
+        if(opened&&!inNotifications&&!inWidgets&&bluetooth&&page!="bt"){
+            if(!options.Has("bluetooth")&&radio==null&&!radioLoading){radioLoading=true;LoadRadio(epoch);}
+            Go("bt");LoadPaired();return;
+        }
         if(opened&&inNotifications==notifications&&inWidgets==widgets){HidePanel();return;}
         if(opened)HidePanel(true);else if(IsVisible){Hide();ClearClosedContent();}
         CaptureInvoker();PrepareOpening();
@@ -257,7 +268,6 @@ sealed partial class Center:Window
         frame.RenderTransform=Transform.Identity;
         idle.Stop();fade.Stop();BeginAnimation(OpacityProperty,null);Opacity=1;
         CenterLink.CloseAudio();
-        options=CenterOptions.Load();
         var style=SharedLook.Load();
         kit=new(style.Theme,style.Effects,Material.Hybrid,style.Motion,style:style.Material);
         handle=new WindowInteropHelper(this).EnsureHandle();
@@ -266,11 +276,12 @@ sealed partial class Center:Window
         bool glass=DwmSetWindowAttribute(handle,38,back,4)==0&&!kit.Solid;
         Background=glass?Brushes.Transparent:kit.Raised;
         HwndSource.FromHwnd(handle)!.CompositionTarget.BackgroundColor=Colors.Transparent;
-        frame.Background=glass?kit.Shell:kit.Raised;
-        frame.BorderBrush=kit.Rim;frame.CornerRadius=new CornerRadius(12);
+        panelNativeBackdrop=glass;
         tray=CenterLink.FindWindowW(null,CenterLink.MacBarTitle);
         if(!IsTopTray(tray))tray=CenterLink.FindWindowW(widgets?"GlassKit.Dock.Widgets":"GlassKit.Dock.Tray",null);
         if(!IsWindowVisible(tray))tray=0;
+        if(!notifications&&!widgets)options=CenterOptions.Load(SharedLook.Root,MacMode);
+        ApplyPanelVisual();
         double available=SystemParameters.WorkArea.Width;
         if(Work(out var area))available=(area.Work.R-area.Work.L)/ScaleFactor;
         Width=Math.Min(notifications?426:widgets?456:MacMode?410:456,Math.Max(180,available-24));
@@ -278,16 +289,16 @@ sealed partial class Center:Window
             using var json=System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(Path.Combine(SharedLook.Root,"modules","dock","settings.json")));
             dockHeight=Math.Clamp(json.RootElement.GetProperty("Size").GetInt32(),48,60);
         }catch(Exception){dockHeight=52;}
-        opened=true;int session=++epoch;page=warning="";parentControl=null;sound=Snapshot.Empty;
+        opened=true;int session=++epoch;page=bluetooth?"bt":"";warning="";parentControl=null;sound=Snapshot.Empty;
         targetHeight=0;
         if(widgets){StartWidgets();PresentPanel(false);return;}
         if(notifications){OpenInbox();return;}
-        BeginFocusUi();connection=("Сеть","Проверка подключения…","\uE839",false);StartOpening();
+        BeginFocusUi();connection=("Сеть","Проверка подключения…","\uE839",false,"");StartOpening();
         if(options.Has("volume"))engine=new Engine(s=>Dispatcher.BeginInvoke(()=>{
             if(session!=epoch)return;
-            bool list=sound.Default!=s.Default||!sound.Outputs.SequenceEqual(s.Outputs)||sound.Master?.Muted!=s.Master?.Muted;
+            bool list=sound.Default!=s.Default||!sound.Outputs.SequenceEqual(s.Outputs)||sound.Master?.Muted!=s.Master?.Muted||sound.Master?.Actual!=s.Master?.Actual;
             sound=s;
-            if(list&&page is "" or "audio")Refresh();else if(s.Master!=null)SyncLevel(s.Master.Level);InitialReady(session,OpeningProvider.Audio);
+            if(list&&page is "" or "audio")Refresh("volume");else if(s.Master!=null)SyncLevel(s.Master.Level);InitialReady(session,OpeningProvider.Audio);
         }),true);
         if(options.Has("network")){try{NetworkInformation.NetworkStatusChanged+=NetworkChanged;}catch(Exception){}LoadConnection(session);}
         StartDevices(session);
@@ -295,7 +306,7 @@ sealed partial class Center:Window
     }
     void ClearClosedContent(){
         if(inNotifications)frame.Child=null;
-        scroll.Content=null;level=null;number=null;mediaHost=null;
+        scroll.Content=null;ForgetPanel();level=null;number=null;mediaHost=null;
     }
     void HidePanel(bool immediate=false){
         if(!opened){if(immediate&&IsVisible){Hide();ClearClosedContent();}return;}
@@ -311,7 +322,7 @@ sealed partial class Center:Window
         if(inWidgets){StopWidgets();return;}
         if(inNotifications){StopInbox();return;}
         if(options.Has("network"))try{NetworkInformation.NetworkStatusChanged-=NetworkChanged;}catch(Exception){}
-        StopMedia();StopDevices();sound=Snapshot.Empty;inputs=new([],"");inputsLoading=false;connection=("Сеть","Проверка подключения…","\uE839",false);
+        StopMedia();StopDevices();sound=Snapshot.Empty;inputs=new([],"");inputsLoading=false;connection=("Сеть","Проверка подключения…","\uE839",false,"");
         if(engine is {} old){engine=null;_=System.Threading.Tasks.Task.Run(old.Dispose);}
     }
     void NetworkChanged(object sender)=>Dispatcher.BeginInvoke(()=>{if(opened&&!inWidgets&&!inNotifications){LoadConnection(epoch);if(page=="network")LoadNetworks();}});
@@ -328,7 +339,7 @@ sealed partial class Center:Window
     }
     void Go(string next){
         if(next!=""&&page=="")RememberControl();
-        page=next;warning="";Render(true);FocusControl(next==""?parentControl:"Назад");
+        page=next;warning="";Render(true);SyncBluetoothVisibility();FocusControl(next==""?parentControl:"Назад");
         if(next=="")parentControl=null;
     }
     void SystemPage(string path){

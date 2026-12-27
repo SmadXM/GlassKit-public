@@ -11,7 +11,7 @@
     <ApplicationIcon>GlassAudio.ico</ApplicationIcon>
     <AssemblyTitle>Glass Audio</AssemblyTitle>
     <Product>GlassKit</Product>
-    <Version>0.3.15</Version>
+    <Version>0.3.16</Version>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../ModuleControl.cs" Link="ModuleControl.cs" />

@@ -27,7 +27,7 @@ sealed partial class Hub
         if(old!=null)Packages.Verify(id,old.Current);
         if(package!=null)await Task.Run(()=>Packages.Install(package));
         else Packages.Verify(id,version);
-        bool auto=prior!=null&&Startup(id)==Command(id,prior);
+        bool auto=prior!=null&&StartupRegistration.Owned(id,Command(id,prior));
         if(m.Running)await Stop(m);
         string target=Path.Combine(Packages.Folder(id,version),Exe(id));
         try{
@@ -36,8 +36,7 @@ sealed partial class Hub
             if(launched.Version!=expected)throw new IOException("Не совпадает версия программы");
             Packages.Select(id,new(version,old?.Current));
             if(auto){
-                using var key=Registry.CurrentUser.CreateSubKey(Key);
-                if(Startup(id)==Command(id,prior!))key.SetValue("Glass"+id,Command(id,target));
+                StartupRegistration.Migrate(id,Command(id,prior!),Command(id,target));
             }
             Log($"Glass {id} {version} запущен");
         }catch{
@@ -55,7 +54,7 @@ sealed partial class Hub
         var m=await Probe(id);
         if(m.Running&&m.Path!=Packages.Active(id))throw new IOException("Сначала закройте внешнюю установку");
         if(m.Running)await Stop(m);
-        if(Startup(id)==Command(id,Packages.Active(id)!))Register(id,Packages.Active(id)!,false);
+        if(StartupRegistration.Owned(id,Command(id,Packages.Active(id)!)))Register(id,Packages.Active(id)!,false);
         Packages.Select(id,null);
         foreach(var v in paths)Packages.Remove(id,v);
     }

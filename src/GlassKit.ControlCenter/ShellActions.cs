@@ -98,7 +98,7 @@ sealed partial class Center
             "Запрос на "+day.ToString("d",CultureInfo.CurrentCulture)+" передан календарю Windows.",CalendarUnavailable);
     }
     FrameworkElement CalendarAction(){
-        var b=kit.Button(CalendarCommand,OpenSystemCalendar,"Ghost",30);
+        var b=kit.Button(CalendarCommand,OpenSystemCalendar,"Ghost",MacMode?26:30,kit.Label(CalendarCommand,MacMode?12:13,PanelTextLink,500));
         b.HorizontalContentAlignment=HorizontalAlignment.Left;b.ToolTip=kit.Tip("Показать выбранную дату в приложении календаря");
         var panel=Stack(b);string info=ShellNote(DayKey(selected),"");if(info.Length!=0)panel.Children.Add(ShellLabel(info));return panel;
     }

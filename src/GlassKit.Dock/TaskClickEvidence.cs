@@ -27,13 +27,15 @@ internal readonly record struct TaskActivationEvidence(string? Key,long At,TaskF
 {
     internal static TaskActivationEvidence Capture(string? key,long at,TaskForegroundTrail trail)=>
         new(key,at,trail.Current,trail.Recent(at));
+    bool Fresh(string key,long now)=>Key!=null&&Key.Equals(key,StringComparison.OrdinalIgnoreCase)&&now>=At&&now-At<=TaskForegroundTrail.EvidenceMs;
+    internal bool IsCurrent(string key,WindowInfo target,long now)=>Fresh(key,now)&&Current.Matches(target);
     internal TaskForegroundStamp Match(string key,WindowInfo target,long now){
-        if(Key==null||!Key.Equals(key,StringComparison.OrdinalIgnoreCase)||now<At||now-At>TaskForegroundTrail.EvidenceMs)return default;
+        if(!Fresh(key,now))return default;
         return Current.Matches(target)?Current:Recent.Matches(target)?Recent:default;
     }
 }
 
-internal readonly record struct DockTilePress(string Key,int Id,Box Bounds,long At,TaskForegroundStamp Direct,TaskForegroundStamp Preactivation,nint RawDown,long ReleasedAt=0)
+internal readonly record struct DockTilePress(string Key,int Id,Box Bounds,long At,TaskForegroundStamp Direct,TaskForegroundStamp Preactivation,nint RawDown,long ReleasedAt=0,bool PreactivationExact=false)
 {
     internal bool Confirms(string? key,int id,float x,float y)=>id==Id&&
         string.Equals(Key,key,StringComparison.OrdinalIgnoreCase)&&Bounds.Contains(x,y);
@@ -44,24 +46,38 @@ internal readonly record struct DockTilePress(string Key,int Id,Box Bounds,long 
     }
 }
 
-internal enum TaskReturnDecision { Wait,Minimize,Activate,Cancel }
+internal enum TaskReturnDecision { Wait,Minimize,MinimizeWithoutActivation,Activate,Cancel }
 internal static class TaskClickReturn
 {
     internal const int WaitMs=120;
     internal static (TaskReturnDecision Decision,TaskForegroundStamp Before,nint Interruption) Initial(
-        WindowInfo target,DockTilePress press,nint foreground,Func<nint,bool> ownChrome,long now){
+        WindowInfo target,DockTilePress press,nint foreground,Func<nint,bool> ownChrome,long now,bool toggleActive=true){
+        if(!Desktop.Valid(target))return(TaskReturnDecision.Cancel,default,0);
+        if(!toggleActive)return(TaskReturnDecision.Activate,default,0);
         bool direct=press.Direct.Matches(target);
         var pre=direct?press.Direct:press.Preactivation;
-        if(!pre.Matches(target))return(TaskReturnDecision.Activate,default,0);
-        bool expired=press.ReleasedAt<=0||now<press.ReleasedAt||now-press.ReleasedAt>=WaitMs;
-        if(Desktop.NormalizeAppWindow(foreground)==target.Handle||direct&&ownChrome(foreground))
-            return(!direct&&expired?TaskReturnDecision.Cancel:TaskReturnDecision.Minimize,pre,0);
-        if(!press.Preactivation.Matches(target))return(TaskReturnDecision.Activate,default,0);
-        // A genuine change to a third application while the user holds the
-        // button is not a transient attributable to that native activation.
-        if(press.RawDown!=target.Handle&&press.RawDown!=0&&!ownChrome(press.RawDown)&&
-            foreground!=0&&foreground!=press.RawDown&&!ownChrome(foreground))
+        // A window that independently minimized during an exact active-task
+        // press has already reached the intended state; don't restore it.
+        if(IsIconic(target.Handle)&&(press.Direct.Identifies(target)||press.PreactivationExact&&press.Preactivation.Identifies(target)))
             return(TaskReturnDecision.Cancel,default,0);
+        if(!pre.Matches(target))return(TaskReturnDecision.Activate,default,0);
+        bool exact=direct||press.PreactivationExact;
+        bool expired=press.ReleasedAt<=0||now<press.ReleasedAt||now-press.ReleasedAt>=WaitMs;
+        if(Desktop.NormalizeAppWindow(foreground)==target.Handle||exact&&ownChrome(foreground))
+            return(!direct&&expired?TaskReturnDecision.Cancel:TaskReturnDecision.Minimize,pre,0);
+        // A third application changes the meaning of the held gesture.
+        // Compare normalised owners, not raw popup HWNDs of one app.
+        if(press.RawDown!=0&&!ownChrome(press.RawDown)&&Desktop.NormalizeAppWindow(press.RawDown)!=target.Handle&&
+            foreground!=0&&!ownChrome(foreground)&&Desktop.NormalizeAppWindow(foreground)!=Desktop.NormalizeAppWindow(press.RawDown))
+            return(TaskReturnDecision.Cancel,default,0);
+        // Exact task foreground at down or this tile's native preactivation
+        // is causal evidence of the requested toggle, not merely a recently
+        // departed app. Minimize only that clicked HWND without reactivating
+        // it or stealing the still-foreground interruption. Do not wait for
+        // a foreground return that might be caused by our own activation.
+        if(exact)return(expired?TaskReturnDecision.Cancel:TaskReturnDecision.MinimizeWithoutActivation,pre,0);
+        // Recent-only evidence is intentionally weaker: keep waiting for a
+        // genuine return, then fail closed to normal activation on expiry.
         return(expired?TaskReturnDecision.Activate:TaskReturnDecision.Wait,pre,foreground);
     }
     internal static TaskReturnDecision Decide(WindowInfo target,TaskForegroundStamp before,nint interruption,nint foreground,

@@ -13,23 +13,29 @@ sealed partial class Center
         var b=kit.Button(name,action,"Icon",32,Glyph(glyph,size));b.ToolTip=kit.Tip(name);return b;
     }
     Button Tile(string glyph,string title,string hint,Action action,bool on=false){
-        var badge=new Border{Width=28,Height=28,CornerRadius=new(14),Background=on?kit.Selection:kit.Inset,
-            Child=Glyph(glyph,15,on?kit.Accent:kit.Secondary)};
-        var b=kit.Button(title,action,"Ghost",44,Row((30,badge),(8,Gap(1)),
-            (0,Stack(kit.Label(title,15,null,550),kit.Label(hint,13,kit.Secondary))),(14,Glyph("\uE76C",10,kit.Muted))));
-        b.Padding=new Thickness(5,0,3,0);b.HorizontalContentAlignment=HorizontalAlignment.Stretch;b.ToolTip=kit.Tip(hint);return b;
+        int size=MacMode?28:30;
+        var badge=new Border{Width=size,Height=size,CornerRadius=new(size/2d),Background=on?PanelActive:PanelBadge,
+            Child=Glyph(glyph,15,on?PanelActiveGlyph:kit.Secondary)};
+        var b=kit.Button(title,action,"Ghost",MacMode?36:42,Row((size,badge),(7,Gap(1)),
+            (0,Stack(kit.Label(title,14,null,550),kit.Label(hint,12,kit.Secondary))),(14,Glyph("\uE76C",10,kit.Muted))));
+        b.Padding=new Thickness(3,0,2,0);b.HorizontalContentAlignment=HorizontalAlignment.Stretch;b.ToolTip=kit.Tip(hint);return b;
     }
     Button Entry(string glyph,string name,Action action,string? subtitle=null,bool active=false){
-        var b=kit.Button(name,action,"Ghost",subtitle==null?36:50,
-            Row((25,Glyph(glyph,16,active?kit.Accent:kit.Secondary)),(8,Gap(1)),
-            (0,subtitle==null?kit.Label(name,13):Stack(kit.Label(name,15,null,550),kit.Label(subtitle,13,kit.Text))),
-            (20,Glyph(active?"\uE73E":"\uE76C",12,active?kit.Accent:kit.Muted))));
+        var b=kit.Button(name,action,"Ghost",subtitle==null?(MacMode?29:34):(MacMode?42:46),
+            Row((25,Glyph(glyph,16,active?PanelLink:kit.Secondary)),(8,Gap(1)),
+            (0,subtitle==null?kit.Label(name,13):Stack(kit.Label(name,14,null,550),kit.Label(subtitle,12,kit.Secondary))),
+            (20,Glyph(active?"\uE73E":"\uE76C",12,active?PanelLink:kit.Muted))));
         b.HorizontalContentAlignment=HorizontalAlignment.Stretch;b.ToolTip=kit.Tip(name);return b;
     }
     UIElement Quick(string title,string icon,string path){
-        var b=kit.Button(title,()=>SystemPage(path),"Ghost",44,
-            Row((20,Glyph(icon,15,kit.Accent)),(8,Gap(1)),(0,kit.Label(title,13,null,550)),(14,Glyph("\uE8A7",10,kit.Muted))));
-        b.HorizontalContentAlignment=HorizontalAlignment.Stretch;b.ToolTip=kit.Tip("Открыть в параметрах Windows");return b;
+        bool night=path=="nightlight";
+        var label=night?(UIElement)Stack(kit.Label(title,MacMode?13:14,null,550),kit.Label("Параметры Windows",11,kit.Secondary)):
+            MacMode?(UIElement)Stack(kit.Label(title,13,null,550),kit.Label("Windows",11,kit.Secondary)):kit.Label(title,14,null,550);
+        var b=kit.Button(title,()=>SystemPage(path),"Ghost",MacMode?36:40,
+            Row((22,Glyph(icon,15,kit.Secondary)),(7,Gap(1)),(0,label),(14,Glyph("\uE8A7",10,kit.Muted))));
+        b.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+        string hint=night?"Открывает параметры Windows. Не переключает ночной свет.":"Открыть в параметрах Windows";
+        b.ToolTip=kit.Tip(hint);if(night)System.Windows.Automation.AutomationProperties.SetHelpText(b,hint);return b;
     }
     Border Rule()=>new(){Height=1,Background=kit.Edge,IsHitTestVisible=false};
     UIElement? Part(string key)=>key switch{
@@ -47,12 +53,13 @@ sealed partial class Center
         return runs.Select(x=>x.ToArray()).ToArray();
     }
     StackPanel HomeBody(Func<string,UIElement?> resolve){
+        ApplyPanelVisual();
         var materialised=new Dictionary<string,UIElement>();
         foreach(var key in options.Order.Where(options.Has))if(resolve(key) is {} view)materialised.Add(key,view);
-        var body=Stack(Row((0,kit.Label("Пункт управления",MacMode?18:26,null,600)),
+        var body=Stack(Row((0,kit.Label("Пункт управления",MacMode?16:21,null,600)),
             (36,materialised.ContainsKey("volume")?Gap(1):IconButton("Открыть Glass Audio","\uE9E9",Mixer)),
             (36,IconButton("Настройки","\uE713",Settings))));
-        if(warning!=""){var note=kit.Label(warning,12,kit.Warning);note.TextWrapping=TextWrapping.Wrap;body.Children.Add(note);}
+        body.Children.Add(BuildWarningSlot());
         if(MacMode)return AppendMacHome(body,materialised);
         var runs=GroupBlocks(options.Order.Where(materialised.ContainsKey));
         bool Lane(string[] run)=>run[0] is "network" or "bluetooth" or "quiet" or "night";
@@ -65,27 +72,62 @@ sealed partial class Center
             }
             if(!connections)return stack;
             // Grouping is spatial; the window already provides the material. No second glass shell.
-            return new Border{Child=stack,Background=kit.ContentPlate,CornerRadius=new(12),Padding=new(4,0,4,0),
+            return new Border{Child=stack,Background=PanelPlate,CornerRadius=new(12),Padding=new(4,0,4,0),
                 BorderThickness=new(kit.Contrast?1:0),BorderBrush=kit.Edge};
         }
         for(int i=0;i<runs.Length;i++){
             var section=Build(runs[i]);
             if(Width>=382&&Lane(runs[i])&&i+1<runs.Length&&Lane(runs[i+1]))
                 section=Row((0,section),(8,Gap(1)),(0,Build(runs[++i])));
-            if(i>0&&body.Children.Count>1){body.Children.Add(Gap(8));body.Children.Add(Rule());body.Children.Add(Gap(8));}
-            else body.Children.Add(Gap(16));
+            if(i>0&&body.Children.Count>1){body.Children.Add(Gap(6));body.Children.Add(Rule());body.Children.Add(Gap(6));}
+            else body.Children.Add(Gap(10));
             body.Children.Add(section);
         }
         if(materialised.Count==0){body.Children.Add(Gap(12));body.Children.Add(Entry("\uE713","Настроить блоки",Settings));}
         return body;
     }
+    readonly Dictionary<string,ContentControl> homeSlots=new();
+    readonly HashSet<string> dirtyParts=new();
+    Border? warningSlot;
+    ContentControl? detailSlot;
+    StackPanel? mountedBody;
+    string mountedPage="";
+    Border BuildWarningSlot(){
+        warningSlot=new Border();UpdateWarning();return warningSlot;
+    }
+    void UpdateWarning(){
+        if(warningSlot==null)return;
+        if(warning==""){warningSlot.Child=null;warningSlot.Visibility=Visibility.Collapsed;return;}
+        var note=kit.Label(warning,12,kit.Warning);note.TextWrapping=TextWrapping.Wrap;
+        warningSlot.Child=note;warningSlot.Visibility=Visibility.Visible;
+    }
+    UIElement MountedPart(string key){
+        // Reserve a truthful, non-interactive entry while a provider is pending
+        // or unavailable; a late response never has to regroup the home tree.
+        var part=Part(key)??UnavailablePart(key);
+        var host=new ContentControl{HorizontalContentAlignment=HorizontalAlignment.Stretch,Content=part};
+        homeSlots[key]=host;return host;
+    }
+    UIElement UnavailablePart(string key)=>kit.Label(key=="brightness"?(lightsLoading?"Проверяем дисплеи…":"Яркость недоступна"):(radioLoading?"Проверяем Bluetooth…":"Bluetooth недоступен"),13,kit.Secondary);
+    void ReplaceSlot(ContentControl host,UIElement next){
+        // Never guess a repeated label or steal focus from another window.
+        var focus=!reviewMode&&opened&&IsActive&&host.IsKeyboardFocusWithin&&Keyboard.FocusedElement is Control old?
+            GetMacFocus(old,Children<Control>(host)):null;
+        host.Content=next;
+        if(focus!=null&&!frame.IsKeyboardFocusWithin&&IsActive){
+            host.ApplyTemplate();host.UpdateLayout();FindMacFocus(Children<Control>(host),focus)?.Focus();
+        }
+    }
     System.Windows.Threading.DispatcherOperation? queuedRefresh;
-    void CancelQueuedRefresh(){queuedRefresh?.Abort();queuedRefresh=null;pending=pendingMedia=false;}
-    void Refresh(){
+    void CancelQueuedRefresh(){queuedRefresh?.Abort();queuedRefresh=null;pending=pendingMedia=false;dirtyParts.Clear();}
+    void ForgetPanel(){homeSlots.Clear();dirtyParts.Clear();mountedBody=null;detailSlot=null;warningSlot=null;}
+    void Refresh(string? part=null){
         if(!opened||inWidgets||inNotifications||firstFramePending)return;
-        if(Mouse.Captured!=null||Keyboard.FocusedElement is GlassSlider or System.Windows.Controls.Primitives.Thumb){pending=true;return;}
-        if(reviewMode){Render();return;}
-        pending=true;QueueRefresh();
+        if(part!=null)dirtyParts.Add(part);
+        pending=true;
+        if(Mouse.Captured!=null||Keyboard.FocusedElement is GlassSlider or System.Windows.Controls.Primitives.Thumb)return;
+        if(reviewMode){FlushRefresh();return;}
+        QueueRefresh();
     }
     void QueueRefresh(){
         if(queuedRefresh!=null)return;
@@ -93,11 +135,27 @@ sealed partial class Center
         queuedRefresh=Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(()=>{
             queuedRefresh=null;
             if(token!=epoch||!opened||inWidgets||inNotifications||firstFramePending)return;
-            if(pending){
+            if(pending||pendingMedia){
                 if(Mouse.Captured!=null||Keyboard.FocusedElement is GlassSlider or System.Windows.Controls.Primitives.Thumb)return;
-                Render();
-            }else if(pendingMedia)RefreshMediaPart();
+                FlushRefresh();
+            }
         }));
+    }
+    void FlushRefresh(){
+        if(mountedBody==null||mountedPage!=page||!ReferenceEquals(scroll.Content,mountedBody)){Render();return;}
+        if(pending){
+            pending=false;
+            UpdateWarning();
+            if(page==""){
+                foreach(var key in dirtyParts)if(homeSlots.TryGetValue(key,out var host))
+                    ReplaceSlot(host,Part(key)??UnavailablePart(key));
+            }else if(detailSlot!=null)ReplaceSlot(detailSlot,DetailBody());
+            dirtyParts.Clear();
+        }
+        if(pendingMedia)RefreshMediaPart(false);
+        // Coalesced provider updates remeasure once without transition or full
+        // content replacement. Explicit navigation remains animated by Render.
+        Fit(mountedBody,false);
     }
     bool pending;
     void SchedulePending(){
@@ -109,32 +167,36 @@ sealed partial class Center
     }
     void Render(bool transition=false){
         if(inWidgets||inNotifications)return;
-        pending=pendingMedia=false;level=null;number=null;mediaHost=null;
-        if(page==""){Fit(HomeBody(Part),transition);return;}
-        var body=Stack();
+        pending=pendingMedia=false;ForgetPanel();level=null;number=null;mediaHost=null;
+        mountedPage=page;
+        if(page==""){mountedBody=HomeBody(MountedPart);Fit(mountedBody,transition);return;}
+        var body=mountedBody=Stack();
         string heading=page switch{"audio"=>"Вывод звука","input"=>"Вход звука","network"=>"Подключения","bt"=>"Bluetooth","media"=>"Медиасессии","screen"=>"Дисплеи","focus"=>"Фокус GlassKit",_=>""};
         body.Children.Add(Row((36,IconButton("Назад","\uE72B",()=>Go(""))),(6,Gap(1)),(0,kit.Label(heading,21,null,625)),(36,IconButton("Настройки","\uE713",Settings))));
-        if(warning!=""){var note=kit.Label(warning,12,kit.Warning);note.TextWrapping=TextWrapping.Wrap;body.Children.Add(note);}
-        {
-            body.Children.Add(Gap(10));
-            switch(page){
-                case "audio":
-                    foreach(var device in sound.Outputs){
-                        string kind=device.Form switch{1=>"Динамики",3=>"Наушники",5=>"Гарнитура",9=>"Цифровой выход",_=>"Аудиовыход"};
-                        body.Children.Add(Entry(device.Form==3?"\uE7F6":"\uE767",device.Name,()=>Pick(device.Id),kind,device.Id==sound.Default));
-                    }
-                    body.Children.Add(Entry("\uE713","Параметры звука Windows",()=>SystemPage("sound")));
-                    body.Children.Add(Entry("\uE9E9","Открыть Glass Audio",Mixer));break;
-                case "input":InputList(body);break;
-                case "media":MediaList(body);break;
-                case "network":Networks(body);break;
-                case "bt":BluetoothList(body);break;
-                case "screen":Screens(body);break;
-                case "focus":FocusBody(body);break;
-            }
-        }
-        Fit(body,transition);
+        body.Children.Add(BuildWarningSlot());body.Children.Add(Gap(10));
+        detailSlot=new ContentControl{HorizontalContentAlignment=HorizontalAlignment.Stretch,Content=DetailBody()};
+        body.Children.Add(detailSlot);Fit(body,transition);
     }
+    StackPanel DetailBody(){
+        var body=Stack();
+        switch(page){
+            case "audio":
+                foreach(var device in sound.Outputs){
+                    string kind=device.Form switch{1=>"Динамики",3=>"Наушники",5=>"Гарнитура",9=>"Цифровой выход",_=>"Аудиовыход"};
+                    body.Children.Add(StableAction(Entry(device.Form==3?"\uE7F6":"\uE767",device.Name,()=>Pick(device.Id),kind,device.Id==sound.Default),"audio:"+device.Id));
+                }
+                body.Children.Add(Entry("\uE713","Параметры звука Windows",()=>SystemPage("sound")));
+                body.Children.Add(Entry("\uE9E9","Открыть Glass Audio",Mixer));break;
+            case "input":InputList(body);break;
+            case "media":MediaList(body);break;
+            case "network":Networks(body);break;
+            case "bt":BluetoothList(body);break;
+            case "screen":Screens(body);break;
+            case "focus":FocusBody(body);break;
+        }
+        return body;
+    }
+    static Button StableAction(Button button,string id){System.Windows.Automation.AutomationProperties.SetAutomationId(button,id);return button;}
     int bodySwaps;
     void Fit(StackPanel body,bool transition){
         // Measure the destination before exposing it. A native Auto scrollbar changes
@@ -173,23 +235,24 @@ sealed partial class Center
         if(level==null||number==null||level.IsMouseCaptureWithin||level.IsKeyboardFocusWithin)return;
         syncing=true;level.Value=n;number.Text=n+"%";syncing=false;
     }
-    UIElement SectionHeading(string title,UIElement? trailing=null)=>Row((0,kit.Label(title,18,null,600)),(-1,trailing??Gap(1)));
+    UIElement SectionHeading(string title,UIElement? trailing=null)=>Row((0,kit.Label(title,MacMode?15:16,null,600)),(-1,trailing??Gap(1)));
     UIElement CapsuleRail(Button leading,GlassSlider slider){
-        slider.Capsule=true;slider.Height=34;slider.VerticalAlignment=VerticalAlignment.Center;
-        leading.Width=32;leading.Height=32;
+        slider.Capsule=MacMode;slider.OpticalCapsule=MacMode;slider.Height=MacMode?28:30;slider.Foreground=PanelLink;slider.VerticalAlignment=VerticalAlignment.Center;
+        leading.Width=30;leading.Height=30;
         // The icon has its own hit target; every point of the real slider remains reachable.
-        return Row((34,leading),(4,Gap(1)),(0,slider));
+        return Row((30,leading),(4,Gap(1)),(0,slider));
     }
     UIElement DisplaySection(GlassSlider slider,TextBlock percent,Action choose){
         return Stack(SectionHeading("Дисплей",percent),Gap(2),
             CapsuleRail(IconButton("Выбрать дисплей","\uE706",choose),slider));
     }
     UIElement AudioSection(GlassSlider slider,TextBlock percent,bool muted,string device,Action mute,Action pick,Action mixer){
-        var link=kit.Button("Открыть микшер",mixer,"Ghost",32,kit.Label("Микшер  ›",13,kit.Accent,550));
+        var link=kit.Button("Открыть микшер",mixer,"Ghost",32,kit.Label("Микшер  ›",12,PanelTextLink,550));
         var meters=Row((0,CapsuleRail(IconButton(muted?"Включить звук":"Выключить звук",muted?"\uE74F":"\uE767",mute),slider)),(42,percent));
         return Stack(SectionHeading("Звук",link),meters,Entry("\uE7F6",device,pick),InputEntry());
     }
     UIElement VolumeBlock(){
+        level=null;number=null;
         if(sound.Master is not {} a)return Stack(SectionHeading("Звук",IconButton("Открыть микшер","\uE9E9",Mixer)),Entry("\uE767","Вывод звука",()=>Go("audio")),InputEntry());
         var id=sound.Default;
         var text=number=kit.Label(a.Level+"%",13,kit.Secondary,600);text.HorizontalAlignment=HorizontalAlignment.Right;
@@ -205,7 +268,7 @@ sealed partial class Center
             if(session==epoch){engine?.Refresh();Go("");}
         }catch(Exception){if(session==epoch)Error("Выберите устройство в параметрах звука Windows.");}
     }
-    static (string Title,string Detail,string Glyph,bool Online) ReadConnection(){
+    static (string Title,string Detail,string Glyph,bool Online,string Profile) ReadConnection(){
         try{
             var p=NetworkInformation.GetInternetConnectionProfile();
             if(p!=null){
@@ -215,23 +278,23 @@ sealed partial class Center
                 string signal=wifi&&p.GetSignalBars() is byte n?$" · {n}/5":"";
                 string type=wifi?"Wi-Fi":p.NetworkAdapter?.IanaInterfaceType==6?"Ethernet":"Сеть";
                 bool internet=p.GetNetworkConnectivityLevel()==NetworkConnectivityLevel.InternetAccess;
-                return (type+signal,internet?(wifi?name:"Подключено"):"Без интернета",wifi?"\uE701":"\uE839",internet);
+                return (type+signal,internet?(wifi?name:"Подключено"):"Без интернета",wifi?"\uE701":"\uE839",internet,p.ProfileName);
             }
         }catch(Exception){}
-        return ("Сеть","Нет подключения","\uE839",false);
+        return ("Сеть","Нет подключения","\uE839",false,"");
     }
-    (string Title,string Detail,string Glyph,bool Online) connection=("Сеть","Проверка подключения…","\uE839",false);
+    (string Title,string Detail,string Glyph,bool Online,string Profile) connection=("Сеть","Проверка подключения…","\uE839",false,"");
     int connectionRequest;
-    (string Title,string Detail,string Glyph,bool Online) Connection()=>connection;
+    (string Title,string Detail,string Glyph,bool Online,string Profile) Connection()=>connection;
     async void LoadConnection(int token){
         int pass=++connectionRequest;
         var next=await Task.Run(ReadConnection);
         if(token!=epoch||pass!=connectionRequest||!opened)return;
         bool changed=next!=connection;connection=next;
-        if(changed&&page is "" or "network")Refresh();
+        if(changed&&page is "" or "network")Refresh("network");
         InitialReady(token,OpeningProvider.Network);
     }
     Button NetworkTile(){
-        var n=Connection();return Tile(n.Glyph,n.Title,n.Detail,()=>{Go("network");LoadNetworks();},n.Online);
+        var n=Connection();return StableAction(Tile(n.Glyph,n.Title,n.Detail,()=>{Go("network");LoadNetworks();},n.Online),"center:network");
     }
 }

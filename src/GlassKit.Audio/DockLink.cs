@@ -1,6 +1,5 @@
 using GlassKit.Core;
 using System.IO.Pipes;
-using System.Text.Json;
 using System.Threading.Channels;
 
 namespace GlassKit.Audio;
@@ -14,66 +13,57 @@ sealed class DockLink : IDisposable
     volatile Preferences options=Preferences.Load();
     public void Configure(Preferences prefs){options=prefs;dirty.Writer.TryWrite(true);}
     public DockLink(Engine engine,Action mixer)=>server=Task.Run(()=>Listen(engine,mixer,stop.Token));
-    public void Publish(Snapshot snapshot){
-        current=snapshot;
-        dirty.Writer.TryWrite(true);
+    public void Publish(Snapshot snapshot){current=snapshot;dirty.Writer.TryWrite(true);}
+    static bool Allowed(Mix a,Preferences p)=>a.Path!=Engine.SystemKey&&!p.Excludes(a.Path);
+    AudioState State(){
+        var s=current;var prefs=options;
+        return new(s.Apps.Where(a=>Allowed(a,prefs)).Select(a=>
+            new AudioLevel(a.Path,a.Level,a.Muted,a.Playing,string.Join(" · ",a.Devices.Select(s.DeviceName)),a.Preference,a.MuteMixed)).ToArray(),
+            s.Outputs.Select(d=>new AudioTarget(d.Id,d.Name)).Prepend(new("","По умолчанию")).ToArray(),s.Master,true);
     }
-    static bool Allowed(Mix a, Preferences p)=>a.Path!=Engine.SystemKey&&!p.Excludes(a.Path);
-    async Task Push(StreamWriter writer,CancellationToken cancel){
-        while(await dirty.Reader.ReadAsync(cancel)){
-            var s=current;
-            var prefs=options;
-            var state=new AudioState(s.Apps.Where(a=>Allowed(a,prefs)).Select(a=>
-                new AudioLevel(a.Path,a.Level,a.Muted,a.Playing,string.Join(" · ",a.Devices.Select(s.DeviceName)),a.Preference,a.MuteMixed)).ToArray(),
-                s.Outputs.Select(d=>new AudioTarget(d.Id,d.Name)).Prepend(new("","По умолчанию")).ToArray(),s.Master,true);
-            await writer.WriteLineAsync(JsonSerializer.Serialize(state).AsMemory(),cancel);
+    Task<AudioDelivery> Dispatch(Engine engine,Action mixer,AudioCommand cmd,CancellationToken life){
+        static Task<AudioDelivery> Refuse()=>Task.FromResult(AudioDelivery.Rejected);
+        var ready=new TaskCompletionSource<AudioDelivery>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Done(AudioDelivery value)=>ready.TrySetResult(value);
+        if(string.IsNullOrEmpty(cmd.Path)||string.IsNullOrEmpty(cmd.Action)||life.IsCancellationRequested)return Refuse();
+        bool Active()=>!life.IsCancellationRequested;
+        if(cmd.Path==":master:"){
+            if(cmd.Action=="mixer"&&cmd.Output==null){mixer();return Task.FromResult(AudioDelivery.Accepted);}
+            if(cmd.Output is not {} endpoint||current.Master?.Preferred!=endpoint||cmd.ExpectedMute!=null)return Refuse();
+            if(cmd.Action=="volume"&&cmd.Value is >=0 and <=100)engine.SetMaster(endpoint,Active,cmd.Value,null,Done);
+            else if(cmd.Action=="mute"&&cmd.Value is 0 or 1)engine.SetMaster(endpoint,Active,null,cmd.Value!=0,Done);
+            else return Refuse();
+            return ready.Task;
         }
+        if(current.Find(cmd.Path) is not {} a||!Allowed(a,options))return Refuse();
+        bool Valid()=>Active()&&current.Find(a.Path) is {} actual&&Allowed(actual,options);
+        if(cmd.Action=="quick-mute"){
+            AudioState Build(Mix m)=>new([new(m.Path,m.Level,m.Muted,m.Playing,"",null,m.MuteMixed)],[],QuickControls:true);
+            if(!QuickAudioPolicy.AcceptPlayback(Build(a),cmd))return Refuse();
+            engine.SetQuickPlayback(a.Path,cmd.ExpectedMute!.Value,cmd.Value==1,()=>Valid()&&current.Find(a.Path) is {} actual&&QuickAudioPolicy.AcceptPlayback(Build(actual),cmd),Done);
+            return ready.Task;
+        }
+        if(cmd.ExpectedMute!=null)return Refuse();
+        switch(cmd.Action){
+            case "volume" when cmd.Output==null&&cmd.Value is >=0 and <=100:engine.Apply(a.Path,Valid,level:cmd.Value,done:Done);break;
+            case "step" when cmd.Output==null&&cmd.Value is >=-20 and <=20:engine.Apply(a.Path,Valid,delta:cmd.Value,done:Done);break;
+            case "mute" when cmd.Output==null&&cmd.Value is 0 or 1:engine.Apply(a.Path,Valid,muted:cmd.Value!=0,done:Done);break;
+            case "output" when a.Preference!=null&&cmd.Output!=null:engine.Apply(a.Path,Valid,route:cmd.Output,done:Done);break;
+            default:return Refuse();  // In particular, never accept a global capture action from a Dock app card.
+        }
+        return ready.Task;
     }
     async Task Listen(Engine engine,Action mixer,CancellationToken cancel){
+        var name=AudioState.Pipe;
         while(!cancel.IsCancellationRequested){
             try{
-                await using var pipe=new NamedPipeServerStream(AudioState.Pipe,PipeDirection.InOut,1,
-                    PipeTransmissionMode.Byte,PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly);
+                await using var pipe=new NamedPipeServerStream(name,PipeDirection.InOut,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly);
                 await pipe.WaitForConnectionAsync(cancel);
-                using var session=CancellationTokenSource.CreateLinkedTokenSource(cancel);
-                using var reader=new StreamReader(pipe,leaveOpen:true);
-                using var writer=new StreamWriter(pipe,leaveOpen:true){AutoFlush=true};
-                dirty.Writer.TryWrite(true);
-                var push=Push(writer,session.Token);
-                try{
-                    while(await reader.ReadLineAsync(cancel) is {Length: <= 8192} line){
-                        if(JsonSerializer.Deserialize<AudioCommand>(line) is not {} cmd)continue;
-                        // A Dock app card can never issue a Windows capture-endpoint change, even if an older client asks.
-                        if(cmd.Action=="quick-mute-input")continue;
-                        if(cmd.Action=="quick-mute"){
-                            bool ValidSession()=>!session.IsCancellationRequested;
-                            if(current.Find(cmd.Path) is {} level&&Allowed(level,options)){
-                                AudioState Build(Mix a)=>new([new(a.Path,a.Level,a.Muted,a.Playing,"",null,a.MuteMixed)],[],QuickControls:true);
-                                if(QuickAudioPolicy.AcceptPlayback(Build(level),cmd))engine.SetQuickPlayback(level.Path,cmd.ExpectedMute!.Value,cmd.Value==1,
-                                    ()=>ValidSession()&&current.Find(level.Path) is {} actual&&Allowed(actual,options)&&QuickAudioPolicy.AcceptPlayback(Build(actual),cmd));
-                            }
-                            continue;
-                        }
-                        if(cmd.Path==":master:"){
-                            if(cmd.Action=="mixer")mixer();
-                            else if(cmd.Output is {} endpoint&&current.Master?.Preferred==endpoint)
-                                engine.SetMaster(endpoint,()=>!session.IsCancellationRequested,
-                                    cmd.Action=="volume"?cmd.Value:null,cmd.Action=="mute"?cmd.Value!=0:null);
-                            continue;
-                        }
-                        if(current.Find(cmd.Path) is not {} a || !Allowed(a,options))continue;
-                        bool Valid()=>!session.IsCancellationRequested&&current.Find(a.Path)!=null;
-                        switch(cmd.Action){
-                            case "volume" when cmd.Value is >=0 and <=100:engine.Apply(a.Path,Valid,level:cmd.Value);break;
-                            case "step" when cmd.Value is >=-20 and <=20:engine.Apply(a.Path,Valid,delta:cmd.Value);break;
-                            case "mute":engine.Apply(a.Path,Valid,muted:cmd.Value!=0);break;
-                            case "output" when a.Preference!=null && cmd.Output!=null:
-                                engine.Apply(a.Path,Valid,route:cmd.Output);break;
-                        }
-                    }
-                }finally{session.Cancel();await push;}
-            }catch(OperationCanceledException){}catch(Exception){if(!cancel.IsCancellationRequested)await Task.Delay(500);}
+                dirty.Reader.TryRead(out _); // the new client receives the latest complete state before any deltas
+                await AudioPipeSession.Run(pipe,dirty.Reader,State,(c,t)=>Dispatch(engine,mixer,c,t),cancel);
+            }catch(OperationCanceledException) when(cancel.IsCancellationRequested){break;}
+            catch(Exception){if(!cancel.IsCancellationRequested)try{await Task.Delay(80,cancel);}catch(OperationCanceledException){break;}}
         }
     }
-    public void Dispose(){stop.Cancel();server.Wait(1200);stop.Dispose();}
+    public void Dispose(){stop.Cancel();if(server.Wait(1200))stop.Dispose();}
 }

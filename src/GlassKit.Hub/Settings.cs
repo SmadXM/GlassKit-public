@@ -49,10 +49,10 @@ sealed partial class Hub
     FrameworkElement SettingsPage(){
         string path=Environment.ProcessPath!;
         var panel=Stack(T("Запуск при входе в Windows",17,null,600),Gap(12),
-            Toggle("Glass Hub",Startup("Hub")==Command("Hub",path),x=>Run(()=>{Register("Hub",path,x);return Task.CompletedTask;})));
+            Toggle("Glass Hub",StartupRegistration.Owned("Hub",Command("Hub",path)),x=>Run(()=>{Register("Hub",path,x);return Task.CompletedTask;})));
         foreach(var m in modules.Values.Where(m=>m.Path!=null)){
             panel.Children.Add(Gap(6));
-            panel.Children.Add(Toggle(m.Name,Startup(m.Id)==Command(m.Id,m.Path!),v=>Run(()=>{
+            panel.Children.Add(Toggle(m.Name,StartupRegistration.Owned(m.Id,Command(m.Id,m.Path!)),v=>Run(()=>{
                 Register(m.Id,m.Path!,v);return Task.CompletedTask;})));
         }
         return Stack(T("Параметры этого пользователя",14,kit.Secondary),Gap(19),Box(panel),Gap(19),

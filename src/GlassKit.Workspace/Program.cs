@@ -20,6 +20,9 @@ internal static class Program
     [STAThread] static int Main(string[] args)
     {
         if(args is ["--review",var directory])return Review.Run(directory);
+        if(args is ["--overview-review",var overviewDirectory])return OverviewFixture.Run(overviewDirectory);
+        if(args is ["--overview-visual-review",var overviewVisualDirectory])return OverviewVisualReview.Run(overviewVisualDirectory);
+        if(OverviewPolicy.IsOverview(args))return OverviewWindow.Run();
         if(args is not ["--show"])return 2;
         using var one=new SingleInstance();if(!one.First)return 0;
         var a=App();var look=SharedLook.Load();using var windows=new Windows();

@@ -6,7 +6,11 @@ sealed partial class Hub
     void Change(SharedLook next){
         if(reviewSave!=null){reviewSave(next);style=next;Draw();return;}
         Run(async ()=>{
-        next.Save();style=next;Draw();
+        // Run owns the busy gate for this edit. Capture the immutable baseline on the UI
+        // thread, wait for the real atomic write without blocking the message pump,
+        // then publish and notify modules on the UI thread only after success.
+        var original=style;
+        style=await next.SaveAsync(original);Draw();
         var missed=new List<string>();
         foreach(var id in ids.Where(id=>ProcessId(id)!=0)){
             try{await ModuleControl.Ask(id,"appearance");}
@@ -87,8 +91,8 @@ sealed partial class Hub
             panel.Children.Add(kit.Button("Открыть управление модулями",()=>Navigate(1)));return panel;
         }
         void Update(LinkOptions value)=>Run(async ()=>{
-            var next=await ModuleControl.Ask("Dock","integration",value);
-            if(next.Link!= (value with{Connected=next.Link?.Connected??false}))throw new IOException("Dock не сохранил параметры");
+            var next=await ModuleControl.Ask("Dock","integration",value,l);
+            if(next.Pid!=dock?.Pid||next.Link is not {} actual||!SettingsTransaction.Confirmed(actual with{Bar=null,Connected=false},l with{Bar=null,Connected=false},value with{Bar=null,Connected=false}))throw new IOException("Dock не сохранил параметры");
         });
         var options=Stack(Toggle("Громкость колёсиком над значком",l.Wheel,x=>Update(l with{Wheel=x})),Gap(8),
             Toggle("Индикатор аудиоактивности",l.Indicators,x=>Update(l with{Indicators=x})));

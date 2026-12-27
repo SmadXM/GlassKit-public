@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/GlassKit.Core/ActionRecipes.cs" Link="ActionRecipes.cs"/>
+    <Compile Include="../../src/GlassKit.Core/RecipeStore.cs" Link="RecipeStore.cs"/>
+    <Compile Include="../../src/GlassKit.Core/SavedRecipeCatalog.cs" Link="SavedRecipeCatalog.cs"/>
+  </ItemGroup>
+</Project>

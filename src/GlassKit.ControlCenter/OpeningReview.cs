@@ -17,7 +17,7 @@ sealed partial class Center{
             window.Show();
             File.WriteAllText(Path.Combine(directory,"opening-host.txt"),$"Synthetic host from review entry to nonactivating offscreen Show: {entry.Elapsed.TotalMilliseconds:F2}ms; not installed process cold start.");
             window.ReviewOpening(directory);
-        }finally{window.opened=false;window.Close();app.Shutdown();}
+        }catch(Exception e){File.WriteAllText(Path.Combine(directory,"opening-failure.txt"),e.ToString());Environment.ExitCode=1;}finally{window.opened=false;window.Close();app.Shutdown();}
     }
     // Synthetic, deterministic providers; no OS provider, account, device or clipboard access.
     void ReviewOpening(string directory){
@@ -44,7 +44,7 @@ sealed partial class Center{
         Check(gate.Expire()&&!gate.Expire(),"no providers presents once immediately");
         // Actual WPF tree and dispatcher paths. Only synthetic focus/night blocks;
         // no real media, network, audio, radio or notification state is requested.
-        frame.Child=viewport;inWidgets=inNotifications=false;options=new CenterOptions{Order=["quiet","night"]};page="";
+        frame.Child=viewport;inWidgets=inNotifications=false;options=new CenterOptions{Order=["quiet","night","network"]};page="";
         var before=bodySwaps;firstFramePending=true;
         Refresh();RequestMediaRefresh();
         Check(bodySwaps==before&&queuedRefresh==null,"no premature tree mount from opening callback");
@@ -52,10 +52,26 @@ sealed partial class Center{
         firstFramePending=false;
         Check(bodySwaps==before+1,"one initial measured content mount");
         rows.Add($"Synthetic first center content measure/arrange/offscreen bitmap: {stopwatch.Elapsed.TotalMilliseconds:F2} ms");
+        var mounted=scroll.Content;var unchanged=Children<Button>((DependencyObject)mounted).First(b=>System.Windows.Automation.AutomationProperties.GetName(b)=="Ночной свет");
+        var providerBefore=homeSlots["network"].Content;
+        connection=("Fixture network","Fixture ready","\uE839",true,"fixture");dirtyParts.Add("network");
         before=bodySwaps;pending=true;QueueRefresh();var op=queuedRefresh;pendingMedia=true;QueueRefresh();QueueRefresh();
         Check(ReferenceEquals(op,queuedRefresh),"adjacent provider requests share one queue entry");
         Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle,new Action(()=>{}));
-        Check(bodySwaps==before+1,"coalesced late provider update still renders once");
+        Check(bodySwaps==before&&ReferenceEquals(mounted,scroll.Content)&&Children<Button>((DependencyObject)mounted).Contains(unchanged),"coalesced late provider updates preserve mounted root and unaffected action");
+        Check(!ReferenceEquals(providerBefore,homeSlots["network"].Content)&&Children<TextBlock>((DependencyObject)mounted).Any(t=>t.Text=="Fixture ready"),"late network snapshot updates its own retained slot");
+        var requests=new ProviderRequests();int oldRead=requests.Begin(),newRead=requests.Begin();
+        Check(!requests.IsCurrent(oldRead,epoch,epoch,true)&&requests.IsCurrent(newRead,epoch,epoch,true)&&!requests.IsCurrent(newRead,epoch,epoch+1,true)&&!requests.IsCurrent(newRead,epoch,epoch,false),"provider generations discard late results and closed sessions");
+        var paired=DistinctDeviceIdentities(new[]{(Id:"a",Name:"Headphones"),(Id:"b",Name:"Headphones"),(Id:"a",Name:"Duplicate")},d=>d.Id);
+        Check(paired.Length==2&&paired.All(d=>d.Name=="Headphones"),"different Bluetooth identities with equal names are retained");
+        using(var started=new ManualResetEventSlim())using(var release=new ManualResetEventSlim())using(var latestDone=new ManualResetEventSlim()){
+            var target=new object();var applied=new List<int>();
+            var writer=new LatestValueWriter<object>((_,value)=>{if(value==1){started.Set();if(!release.Wait(2000))throw new TimeoutException();}applied.Add(value);},(_,_,error)=>{if(error==null&&applied.LastOrDefault()==3)latestDone.Set();});
+            writer.Enqueue(target,1);Check(started.Wait(2000),"brightness fixture starts first write");
+            var stale=writer.Enqueue(target,2);var recent=writer.Enqueue(target,3);release.Set();
+            Check(latestDone.Wait(2000)&&!writer.IsLatest(target,stale)&&writer.IsLatest(target,recent),"latest queued brightness result wins");
+            Check(writer.Close().Wait(2000)&&applied.SequenceEqual([1,3])&&writer.Enqueue(target,4)==0,"brightness queue serializes, coalesces, and rejects writes after close");
+        }
         before=bodySwaps;pending=true;QueueRefresh();epoch++;
         Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle,new Action(()=>{}));
         Check(bodySwaps==before,"stale epoch cannot mount a new tree");

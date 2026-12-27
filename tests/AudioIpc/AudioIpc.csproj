@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0-windows</TargetFramework><OutputType>Exe</OutputType><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+  <ItemGroup><ProjectReference Include="../../src/GlassKit.Core/GlassKit.Core.csproj"/><Compile Include="../../src/GlassKit.Dock/AudioClient.cs"/><Compile Include="../../src/GlassKit.Audio/AudioPipeSession.cs"/></ItemGroup>
+</Project>

@@ -8,7 +8,7 @@ sealed partial class Center
     FrameworkElement Sky(int code,int size){
         var group=new DrawingGroup();
         using(var dc=group.Open()){
-            var line=new Pen(kit.Accent,1.65){StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round};
+            var line=new Pen(PanelLink,1.65){StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round};
             dc.DrawRectangle(Brushes.Transparent,null,new Rect(0,0,24,24));
             if(code<=2){
                 double x=code==0?12:8;
@@ -21,9 +21,9 @@ sealed partial class Center
             if(code>0){
                 dc.DrawGeometry(kit.Inset,line,Geometry.Parse("M 6,16 C 0,16 0,8 6,8 C 8,1 18,3 18,9 C 24,9 24,16 18,16 Z"));
                 if(code is 45 or 48)dc.DrawLine(line,new(6,20),new(18,20));
-                else if(code>=95)dc.DrawGeometry(kit.Accent,null,Geometry.Parse("M 12,13 L 8,20 12,20 10,24 17,17 13,17 16,13 Z"));
+                else if(code>=95)dc.DrawGeometry(PanelLink,null,Geometry.Parse("M 12,13 L 8,20 12,20 10,24 17,17 13,17 16,13 Z"));
                 else if(code>=50)for(int i=6;i<=18;i+=6){
-                    if(code is >=71 and <=77 or 85 or 86)dc.DrawEllipse(kit.Accent,null,new(i,20),1.4,1.4);
+                    if(code is >=71 and <=77 or 85 or 86)dc.DrawEllipse(PanelLink,null,new(i,20),1.4,1.4);
                     else dc.DrawLine(line,new(i,19),new(i-1,22));
                 }
             }
@@ -34,16 +34,17 @@ sealed partial class Center
     // weather code is shown by Sky. Keep the text side clear even on a busy desktop.
     Brush WeatherScene(){
         if(kit.Solid)return kit.Raised;
+        if(MacMode)return PanelPlate;
         var art=new DrawingGroup();
         using(var dc=art.Open()){
-            dc.DrawRectangle(kit.ContentPlate,null,new Rect(0,0,400,128));
+            dc.DrawRectangle(PanelPlate,null,new Rect(0,0,400,128));
             // Terrain is ambient artwork, not a local blue theme. Every layer takes
             // its colour from the selected material, and never backs dense labels.
             dc.PushOpacity(.16);
             dc.DrawGeometry(kit.Secondary,null,Geometry.Parse("M 65,128 C 145,116 215,52 283,69 S 371,89 400,79 L 400,128 Z"));
-            dc.Pop();dc.PushOpacity(.24);
+            dc.Pop();dc.PushOpacity(.12);
             dc.DrawGeometry(kit.Accent,null,Geometry.Parse("M 0,128 C 126,123 170,74 238,89 S 341,132 400,107 L 400,128 Z"));
-            dc.Pop();dc.PushOpacity(.22);
+            dc.Pop();dc.PushOpacity(.10);
             dc.DrawGeometry(kit.Muted,null,Geometry.Parse("M 0,128 C 83,88 165,98 207,115 S 325,137 400,115 L 400,128 Z"));
             dc.Pop();dc.PushOpacity(.36);
             for(int i=0;i<17;i++){
@@ -56,6 +57,10 @@ sealed partial class Center
     }
     FrameworkElement ForecastCredit(bool compact=false){
         var links=kit.WeatherCredits(compact:compact,navigate:reviewMode?(reviewWeatherOpen??(_=>{})):null);
+        foreach(var button in links.Children.OfType<Button>()){
+            button.Foreground=PanelTextLink;
+            if(button.Content is TextBlock label)label.Foreground=PanelTextLink;
+        }
         links.Margin=compact?new(4,2,4,0):new(12,2,12,0);return links;
     }
     FrameworkElement WeatherTile(bool compact=false){
@@ -70,8 +75,8 @@ sealed partial class Center
             System.Windows.Automation.AutomationProperties.SetHelpText(compactTile,$"{city}, {temperature}, {condition}. Открыть подробный прогноз.");
             return Stack(compactTile,ForecastCredit(true));
         }
-        var heading=kit.Label(city,18,kit.Text,600);
-        var reading=kit.Label(temperature,52,kit.Text,500);
+        var heading=kit.Label(city,MacMode?15:17,kit.Text,600);
+        var reading=kit.Label(temperature,MacMode?42:48,kit.Text,450);
         var description=kit.Label(condition,15,kit.Text,550);
         var summary=Stack(heading,reading,description);
         var daily=f.Days.Length>0?$"Мин. {layout.Degrees(f.Days[0].Low)}   Макс. {layout.Degrees(f.Days[0].High)}":"";
@@ -79,7 +84,7 @@ sealed partial class Center
         var hero=Stack(Row((0,summary),(8,Gap(1)),(72,Sky(f.Code,64))));
         if(supporting.Length!=0){hero.Children.Add(Gap(4));hero.Children.Add(kit.Label(supporting,13,kit.Secondary));}
         var tileBody=Stack();
-        var scene=new Border{Child=hero,Padding=new(16),CornerRadius=new(16),Background=WeatherScene(),BorderBrush=kit.Edge};
+        var scene=new Border{Child=hero,Padding=new(MacMode?9:14),CornerRadius=new(16),Background=MacMode&&detail!="weather"?Brushes.Transparent:WeatherScene(),BorderBrush=kit.Edge};
         scene.BorderThickness=new Thickness(kit.Contrast?1:0);tileBody.Children.Add(scene);
         if(f.Hours.Any()){tileBody.Children.Add(Gap(8));tileBody.Children.Add(HourStrip(f.Hours.Take(6)));}
         bool stale=DateTimeOffset.UtcNow-f.Updated>TimeSpan.FromMinutes(45);
@@ -89,7 +94,7 @@ sealed partial class Center
         }
         tileBody.ToolTip=kit.Tip($"Open-Meteo · {f.Updated.LocalDateTime:g}");
         if(detail=="weather"){tileBody.Children.Add(ForecastCredit());tileBody.Children.Add(kit.Label("Единицы и подписи адаптированы GlassKit.",11,kit.Secondary));return tileBody;}
-        UIElement surface=MacMode?new Border{CornerRadius=new(18),Background=kit.ContentPlate,
+        UIElement surface=MacMode?new Border{CornerRadius=new(16),Background=PanelPlate,
             BorderBrush=kit.Edge,BorderThickness=new(kit.Contrast?1:0),Padding=new(0,0,0,8),Child=tileBody}:tileBody;
         var tile=WidgetButton("Прогноз погоды",surface,()=>VisitWidget("weather"));
         System.Windows.Automation.AutomationProperties.SetHelpText(tile,$"{city}, {temperature}, {condition}. {supporting}");

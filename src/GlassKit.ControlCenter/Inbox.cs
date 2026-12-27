@@ -26,7 +26,8 @@ sealed partial class Center
     string feedback="";
     bool deleting,queued,inboxReading,inboxReadAgain,inboxInitialRead,inboxReadRequest;
     Border? inboxHeaderSlot;
-    StackPanel? inboxContent;
+    StackPanel? inboxContent,inboxBody;
+    double inboxMaxHeight,inboxInnerWidth;
     double inboxContentLimit;
     bool inboxReserved;
     readonly DispatcherTimer fallbackRefresh=new(){Interval=TimeSpan.FromSeconds(8)};
@@ -51,7 +52,7 @@ sealed partial class Center
         month=selected.AddDays(1-System.Globalization.CultureInfo.CurrentCulture.Calendar.GetDayOfMonth(selected));
         collapsed=false;offset=0;feedback="";deleting=queued=inboxReading=inboxReadAgain=inboxReadRequest=false;inboxInitialRead=true;
         folded.Clear();seenGroups.Clear();expanded.Clear();noticePath.Clear();changedNotices.Clear();
-        inboxReserved=false;inboxHeaderSlot=null;inboxContent=null;
+        inboxReserved=false;inboxHeaderSlot=null;inboxContent=null;inboxBody=null;
         int session=epoch;
         void Changed()=>Dispatcher.BeginInvoke(()=>{
             if(session!=epoch)return;
@@ -74,7 +75,8 @@ sealed partial class Center
         if(macShelfSession){StopMacShelfWidgets();macShelfSession=false;}
         fallbackRefresh.Stop();fallbackRefresh.Tick-=CheckInbox;
         source?.Dispose();source=null;inboxReading=inboxReadAgain=inboxReadRequest=false;
-        inboxHeaderSlot=null;inboxContent=null;inboxReserved=false;
+        calendarUi=null; // Session ended: the calendar child would otherwise retain its detached notification body.
+        inboxHeaderSlot=null;inboxContent=null;inboxBody=null;inboxReserved=false;
         if(!IsVisible)frame.Child=null;
     }
     async void SyncInbox(bool request=false,bool check=false){
@@ -107,18 +109,32 @@ sealed partial class Center
         if(!initial)changedNotices.UnionWith(NoticeDelta(before,feed.Items));
         if(initial&&firstFramePending&&openingBatch.Complete(OpeningProvider.Inbox)){
             DrawInbox();PresentPanel(false);
-        }else if(inboxReserved&&!(MacShelf&&(editing||detail!=""))&&inboxHeaderSlot is {} header&&inboxContent is {} content){
-            // The deadline already displayed a fixed-size slot. Populate it in
-            // place, retaining the calendar, the window, shelf and widget trees.
-            var items=prefs.Newest?feed.Items:feed.Items.Reverse().ToArray();
-            var focus=header.IsKeyboardFocusWithin&&Keyboard.FocusedElement is Control focused?GetMacFocus(focused,Children<Control>(header)):null;
-            header.Child=InboxHeader(items,feed.Live,content);
-            FillInboxContent(content,items,feed.Message,feed.CanRequest,inboxContentLimit,false);
-            if(focus!=null&&!reviewMode&&opened&&IsActive){
-                header.UpdateLayout();if(!frame.IsKeyboardFocusWithin)FindMacFocus(Children<Control>(header),focus)?.Focus();
-            }
-        }else DrawInbox();
+        }else if(!UpdateInboxFeed(feed))DrawInbox();
         if(again)SyncInbox(requestAgain);
+    }
+    bool UpdateInboxFeed(INotificationFeed feed){
+        if(MacShelf&&(editing||detail!="")||inboxHeaderSlot is not {} header||inboxContent is not {} content||inboxBody is not {} body)return false;
+        if(MacShelf?macShelfScroll==null||!ReferenceEquals(frame.Child,macShelfScroll):!ReferenceEquals(frame.Child,body))return false;
+        // Keep the entire shelf/calendar/outer scroll container. Only the
+        // notification stream and header have changed. Restore a uniquely
+        // identified focus action after replacement, not a repeated title.
+        MacFocus? focus=!reviewMode&&opened&&IsActive&&(header.IsKeyboardFocusWithin||content.IsKeyboardFocusWithin)&&Keyboard.FocusedElement is Control focused?
+            GetMacFocus(focused,Children<Control>(body)):null;
+        var items=prefs.Newest?feed.Items:feed.Items.Reverse().ToArray();
+        header.Child=InboxHeader(items,feed.Live,content);
+        FillInboxContent(content,items,feed.Message,feed.CanRequest,inboxContentLimit,false);
+        // A bounded opening fallback stays the exact same height; settled new
+        // arrivals may need more/less space, but never replay the open animation.
+        if(!inboxReserved){
+            body.InvalidateMeasure();body.Measure(new Size(inboxInnerWidth,double.PositiveInfinity));
+            Height=Math.Min(inboxMaxHeight,Math.Ceiling(body.DesiredSize.Height+InboxInset));
+            BeginAnimation(HeightProperty,null);
+            if(!reviewMode&&tray==0&&IsVisible)Position();
+        }
+        if(focus!=null&&!reviewMode&&opened&&IsActive){
+            frame.UpdateLayout();if(!frame.IsKeyboardFocusWithin)FindMacFocus(Children<Control>(body),focus)?.Focus();
+        }
+        return true;
     }
     async void DeleteNotices(Notice[] items,FrameworkElement visual){
         if(deleting||source is not {} feed)return;
@@ -133,16 +149,16 @@ sealed partial class Center
         }
         deleting=false;
         feedback=ok?"":"Windows не подтвердила удаление";
-        DrawInbox();
+        if(!UpdateInboxFeed(feed))DrawInbox();
         CenterLink.Signal(CenterLink.Badge);
         if(queued&&ok){queued=false;SyncInbox();}
     }
     UIElement SourceIcon(Notice n){
-        if(n.Logo==null)return kit.Icon("bell",16,kit.Accent);
+        if(n.Logo==null)return kit.Icon("bell",16,PanelLink);
         var logo=new Image{Width=21,Height=21};_=NotificationSource.LoadLogo(logo,n.Logo);return logo;
     }
-    Border NoticeTile(UIElement child)=>new(){Child=child,Padding=new(12,8,8,8),Margin=new(0,0,8,8),
-        Background=kit.ContentPlate,CornerRadius=new(12),BorderBrush=kit.Edge,
+    Border NoticeTile(UIElement child)=>new(){Child=child,Padding=new(10,6,6,6),Margin=new(0,0,6,6),
+        Background=PanelPlate,CornerRadius=new(MacMode?15:10),BorderBrush=kit.Edge,
         BorderThickness=new(SystemParameters.HighContrast?1:0)};
     FrameworkElement NoticeRow(Notice n){
         var row=Stack();
@@ -150,7 +166,7 @@ sealed partial class Center
         row.Children.Add(Row((0,kit.Label(n.App,13,kit.Secondary,500)),
             (-1,kit.Label(stamp,10,kit.Muted)),(27,MacFocusId(IconButton("Закрыть уведомление","\uE711",()=>DeleteNotices([n],row),10),$"notice:{n.Id}:close"))));
         bool full=expanded.Contains(n.Id);
-        var title=kit.Label(n.Title,15,null,550);
+        var title=kit.Label(n.Title,14,null,550);
         var body=kit.Label(n.Body,13,kit.Secondary);
         if(full)title.TextWrapping=TextWrapping.Wrap;
         body.TextWrapping=TextWrapping.Wrap;body.LineHeight=17;
@@ -171,8 +187,8 @@ sealed partial class Center
         var row=Stack();var recent=group.MaxBy(n=>n.Time)!;
         var cap=Stack(kit.Label(recent.App,closedGroup?14:13,closedGroup?kit.Text:kit.Secondary,620));
         if(closedGroup){cap.Children.Add(Gap(3));cap.Children.Add(kit.Label(recent.Title,13,kit.Secondary));}
-        var counter=new Border{Child=kit.Label(group.Length.ToString(),11,kit.Accent,610),
-            Background=kit.Selection,CornerRadius=new(9),Padding=new(7,2,7,2),VerticalAlignment=VerticalAlignment.Center};
+        var counter=new Border{Child=kit.Label(group.Length.ToString(),11,PanelTextLink,610),
+            Background=PanelBadge,CornerRadius=new(9),Padding=new(7,2,7,2),VerticalAlignment=VerticalAlignment.Center};
         var toggle=kit.Button(recent.App,()=>{
             if(!folded.Add(key))folded.Remove(key);
             DrawInbox();
@@ -219,7 +235,7 @@ sealed partial class Center
         VirtualizingPanel.SetScrollUnit(list,ScrollUnit.Pixel);
         VirtualizingPanel.SetIsVirtualizing(list,true);
         var thumb=new Thumb{Template=new ControlTemplate(typeof(Thumb)){VisualTree=RailVisual()},Background=kit.Secondary,
-            Width=4,HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Top,Opacity=.55,
+            Width=3,HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Top,Opacity=.55,
             Visibility=Visibility.Collapsed};
         ScrollViewer? viewer=null;
         list.AddHandler(ScrollViewer.ScrollChangedEvent,new ScrollChangedEventHandler((_,e)=>{
@@ -238,8 +254,8 @@ sealed partial class Center
                 v.ScrollToVerticalOffset(v.VerticalOffset+e.VerticalChange*v.ScrollableHeight/(v.ViewportHeight-thumb.Height));
         };
         // An unattached ListBox has no themed template yet and reports zero desired height.
-        double estimate=items.Sum(n=>folded.Contains(n.Key)&&prefs.Group?0:expanded.Contains(n.Id)?330:108)
-            +(prefs.Group?items.GroupBy(n=>n.Key).Where(g=>g.Count()>1).Sum(g=>folded.Contains(g.Key)?74:38):0);
+        double estimate=items.Sum(n=>folded.Contains(n.Key)&&prefs.Group?0:expanded.Contains(n.Id)?330:(MacMode?96:108))
+            +(prefs.Group?items.GroupBy(n=>n.Key).Where(g=>g.Count()>1).Sum(g=>folded.Contains(g.Key)?(MacMode?64:74):38):0);
         var grid=new Grid{Height=Math.Min(Math.Min(420,limit),Math.Max(36,estimate)),ClipToBounds=true};
         grid.Children.Add(list);grid.Children.Add(thumb);return grid;
     }
@@ -251,7 +267,7 @@ sealed partial class Center
         System.Windows.Automation.AutomationProperties.SetAutomationId(refresh,"inbox:refresh");
         System.Windows.Automation.AutomationProperties.SetAutomationId(quiet,"inbox:quiet");
         System.Windows.Automation.AutomationProperties.SetAutomationId(clear,"inbox:clear");
-        var header=Stack(Row((0,kit.Label("Уведомления",18,null,600)),(32,quiet),(32,refresh),
+        var header=Stack(Row((0,kit.Label("Уведомления",MacMode?16:18,null,600)),(32,quiet),(32,refresh),
             (-1,items.Length==0?Gap(1):clear)));
         if(feedback!="")header.Children.Add(kit.Label(feedback,12,kit.Error));
         return header;
@@ -274,6 +290,7 @@ sealed partial class Center
         if(MacShelf&&(editing||detail!=""))return;
         var feed=source;
         if(feed==null&&(!reviewMode||reviewNotices==null))return;
+        ApplyPanelVisual();
         if(feed!=null&&inboxInitialRead)loading=true;
         Notice[] snapshot=reviewMode&&reviewNotices!=null?reviewNotices:feed!.Items;
         bool live=feed?.Live==true,canRequest=feed?.CanRequest==true;
@@ -293,15 +310,15 @@ sealed partial class Center
         var items=prefs.Newest?snapshot:snapshot.Reverse().ToArray();
         var content=inboxContent=Stack();
         var header=inboxHeaderSlot=new Border{Child=InboxHeader(items,live,content)};
-        var divider=new Border{Height=1,Background=kit.Edge,Margin=new(0,9,0,9)};
+        var divider=new Border{Height=1,Background=kit.Edge,Margin=new(0,6,0,6)};
         double width=Width-frame.Padding.Left-frame.Padding.Right-2;
-        var body=Stack();
+        var body=inboxBody=Stack();inboxMaxHeight=max;inboxInnerWidth=width;
         if(prefs.Calendar&&prefs.CalendarFirst){body.Children.Add(calendar);body.Children.Add(divider);}
         body.Children.Add(header);body.Children.Add(Gap(7));body.Children.Add(content);
         if(prefs.Calendar&&!prefs.CalendarFirst){body.Children.Add(divider);body.Children.Add(calendar);}
         void Measure()=>body.Measure(new Size(width,double.PositiveInfinity));
         Measure();
-        double available=MacShelf?Math.Clamp(max*.38,100,320):Math.Max(35,max-body.DesiredSize.Height-28);
+        double available=MacShelf?Math.Clamp(max*.38,100,320):Math.Max(35,max-body.DesiredSize.Height-InboxInset);
         // Reserve room only in the bounded fallback. The late initial snapshot
         // never changes window size; normal ready-first openings keep natural height.
         bool waiting=loading&&feed!=null&&inboxInitialRead;
@@ -312,10 +329,10 @@ sealed partial class Center
         // The parent was measured above and has not been arranged yet. WPF
         // defers invalidation from its newly populated nested StackPanel.
         content.Measure(new Size(width,double.PositiveInfinity));
-        double height=Math.Min(max,Math.Ceiling(body.DesiredSize.Height+content.DesiredSize.Height+28));
+        double height=Math.Min(max,Math.Ceiling(body.DesiredSize.Height+content.DesiredSize.Height+InboxInset));
         if(MacShelf){
-            body.Children.Add(Gap(12));body.Children.Add(macWidgetHost=new Border{Child=MacWidgetSection()});
-            body.InvalidateMeasure();Measure();height=Math.Min(max,Math.Ceiling(body.DesiredSize.Height+28));
+            body.Children.Add(Gap(8));body.Children.Add(macWidgetHost=new Border{Child=MacWidgetSection()});
+            body.InvalidateMeasure();Measure();height=Math.Min(max,Math.Ceiling(body.DesiredSize.Height+InboxInset));
             MountMacShelf(body);
         }else frame.Child=body;
         double old=Height;Height=height;

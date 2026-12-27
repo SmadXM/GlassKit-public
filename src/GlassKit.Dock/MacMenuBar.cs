@@ -18,6 +18,12 @@ namespace GlassKit.Dock;
 sealed class MacMenuBar : IDisposable
 {
     internal const int HeightDip=30;
+    // The tightest usable top bar must fit the logo/app/window area, the
+    // permanent local Control Center and one explicit overflow affordance.
+    const int MenuMargin=8,MinLeftWidth=120,CenterWidth=36,MoreWidth=34;
+    internal const int MinMenuWidthDip=2*MenuMargin+MinLeftWidth+CenterWidth+MoreWidth;
+    internal static bool FitsMenuWidth(int physicalWidth,double scale)=>
+        double.IsFinite(scale)&&scale>0&&physicalWidth>=Math.Ceiling(MinMenuWidthDip*scale);
     [StructLayout(LayoutKind.Sequential)] struct AppBarData{
         public int Size;
         public nint Window;
@@ -44,6 +50,9 @@ sealed class MacMenuBar : IDisposable
     readonly uint callback=RegisterWindowMessageW("GlassKit.MenuBar.AppBar.1");
     readonly uint restart=RegisterWindowMessageW("TaskbarCreated");
     readonly MenuSurface surface;
+    readonly DispatcherTimer statusTimer=new(){Interval=TimeSpan.FromSeconds(5)};
+    readonly MacStatusSampler sampler;
+    void SampleStatus()=>_ = sampler.SampleAsync();
     AppBarData data;
     Rect? placed;
     Screen? screen;
@@ -70,9 +79,10 @@ sealed class MacMenuBar : IDisposable
         host.AddHook(Message);
         SetWindowTextW(host.Handle,CenterLink.MacBarTitle);
         SetPropW(host.Handle,CenterLink.MacBarSentinel,1);
-        surface=new MenuSurface(Dispatch);
+        surface=new MenuSurface(Dispatch,Overflow.Close);
+        sampler=new MacStatusSampler(host.Dispatcher,()=>Active,MacStatusSnapshot.ReadAsync,surface.UpdateSystemStatus);
         surface.BindOwner(host.Handle);
-        host.RootVisual=surface.Root;
+        host.RootVisual=surface.Root; statusTimer.Tick+=(_,_)=>SampleStatus();
         data=new(){Size=Marshal.SizeOf<AppBarData>(),Window=host.Handle,Callback=callback,Edge=1};
     }
     internal static nint ZOrder(bool fullscreenNotice)=>(nint)(fullscreenNotice?1:-1); // HWND_BOTTOM / HWND_TOPMOST
@@ -83,7 +93,7 @@ sealed class MacMenuBar : IDisposable
     internal static Rect QueriedBounds(Rect queried,Screen monitor)=>queried with{
         B=queried.T+RequestedBounds(monitor).Height};
     internal bool Place(Screen monitor,Options next){
-        if(disposed||changing||callback==0)return false;
+        if(disposed||changing||callback==0||!FitsMenuWidth(monitor.Full.Width,monitor.Scale))return false;
         screen=monitor;
         try{
             changing=true;
@@ -95,11 +105,11 @@ sealed class MacMenuBar : IDisposable
             if(SHAppBarMessage(2,ref data)==0)return false;
             data.Bounds=QueriedBounds(data.Bounds,monitor);
             var expected=data.Bounds;
-            if(expected.Width<=0||expected.T<monitor.Full.T||expected.B>monitor.Full.B)return false;
+            if(!FitsMenuWidth(expected.Width,monitor.Scale)||expected.T<monitor.Full.T||expected.B>monitor.Full.B)return false;
             if(placed!=expected||monitor.Area.T<expected.B){
                 if(SHAppBarMessage(3,ref data)==0)return false;
                 var r=data.Bounds;
-                if(r.Width<=0||r.Height<=0||r.T<monitor.Full.T||r.B>monitor.Full.B)return false;
+                if(!FitsMenuWidth(r.Width,monitor.Scale)||r.Height<=0||r.T<monitor.Full.T||r.B>monitor.Full.B)return false;
                 if(!SetWindowPos(host.Handle,ZOrder(fullscreenSuspended),r.L,r.T,r.Width,r.Height,0x0050))return false;
                 placed=r;
             }else if(!IsWindowVisible(host.Handle)){
@@ -112,6 +122,7 @@ sealed class MacMenuBar : IDisposable
             }
             options=next;
             surface.Set(next,placed!.Value.Width/monitor.Scale,nativeBackdrop);
+            if(!statusTimer.IsEnabled){statusTimer.Start();SampleStatus();}
             return Active;
         }finally{changing=false;}
     }
@@ -139,6 +150,7 @@ sealed class MacMenuBar : IDisposable
     nint Message(nint hwnd,int message,nint w,nint l,ref bool handled){
         if(message==0x21){handled=true;return 3;} // ordinary mouse interaction does not steal focus
         if(message==restart&&restart!=0){
+            statusTimer.Stop();sampler.Invalidate();
             registered=false;placed=null;fullscreenSuspended=false;surface.Close();surface.ForgetFocus();
             SetWindowPos(host.Handle,0,0,0,0,0,0x0097);
             QueueRefresh();
@@ -168,7 +180,7 @@ sealed class MacMenuBar : IDisposable
     }
     internal void Dismiss()=>surface.Close();
     public void Dispose(){
-        if(disposed)return;disposed=true;
+        if(disposed)return;disposed=true;statusTimer.Stop();sampler.Dispose();
         surface.Close();surface.ForgetFocus();
         RemovePropW(host.Handle,CenterLink.MacAnchorProperty);
         RemovePropW(host.Handle,CenterLink.MacBarSentinel);
@@ -228,20 +240,27 @@ sealed class MacMenuBar : IDisposable
             if(p.Volume)items.Add(new(6,34,"Glass Audio","sound"));
         }
         items.Add(new(10,34,"Поиск","search"));
-        // Network, Bluetooth and battery currently share the existing Control Center.
-        // The system menu/Launcher retain explicit access if all of these are hidden.
-        if(p.Tray&&(p.Network||p.Bluetooth||p.Battery))items.Add(new(5,36,"Пункт управления","settings"));
+        if(p.Tray&&p.Network)items.Add(new(20,30,"Сеть · параметры Windows","network"));
+        if(p.Tray&&p.Bluetooth)items.Add(new(21,30,"Bluetooth · список устройств","bluetooth"));
+        if(p.Tray&&p.Battery)items.Add(new(22,36,"Питание · параметры Windows","battery"));
+        // Control Center is a local GlassKit command, not a network, battery,
+        // Bluetooth or Explorer tray indicator. It remains when Tray is off.
+        items.Add(new(5,CenterWidth,"Пункт управления","settings"));
         if(p.Tray&&(p.Clock||p.Date||p.Notices)){
             bool text=p.Clock||p.Date;
             int clockWidth=p.Clock&&p.Date?(width<620?100:148):p.Clock?62:width<620?64:100;
             items.Add(new(9,text?clockWidth:34,p.Notices?"Календарь, уведомления и виджеты":"Календарь",text?"":"bell"));
         }
-        int available=Math.Max(34,width-170);
+        // Invalid physical widths are refused by Place before reserving space.
+        // At supported compact widths reserve CC + More, leaving at least the
+        // existing 120 DIP of left app/menu chrome. Never strand or duplicate CC.
+        if(width<MinMenuWidthDip-2*MenuMargin)return([],items.ToArray());
+        int available=Math.Max(CenterWidth+MoreWidth,width-170);
         if(items.Sum(i=>i.Width)<=available)return(items.ToArray(),[]);
-        var more=new StatusItem(8,34,"Ещё","down");
+        var more=new StatusItem(8,MoreWidth,"Ещё","down");
         var keep=new HashSet<int>();
         int remaining=available-more.Width;
-        foreach(int id in new[]{9,5,10,3,6,1,2})
+        foreach(int id in new[]{5,9,10,3,6,20,21,22,1,2})
             if(items.FirstOrDefault(q=>q.Id==id) is {} item&&item.Width<=remaining){
                 keep.Add(id);remaining-=item.Width;
             }
@@ -257,7 +276,7 @@ sealed class MacMenuBar : IDisposable
     // This is a menu of our real actions, not a reconstruction of Explorer's
     // notification-area icons. Only the final explicit handoff invokes id 2.
     internal static AdditionalItem[] PlanAdditional(IEnumerable<StatusItem> hidden,bool nativeHandoff){
-        var items=hidden.Where(i=>i.Id is 1 or 3 or 5 or 6 or 9 or 10)
+        var items=hidden.Where(i=>i.Id is 1 or 3 or 5 or 6 or 9 or 10 or 20 or 21 or 22)
             .DistinctBy(i=>i.Id).Select(i=>new AdditionalItem(i.Id,i.Name,
                 i.Icon.Length!=0?i.Icon:i.Id==3?"keys":"clock")).ToList();
         if(nativeHandoff){
@@ -280,7 +299,7 @@ sealed class MacMenuBar : IDisposable
         return tid>0&&pid>0?new(h,pid,tid):null;
     }
     // Shared production/fixture visual tree; fixture never constructs HWND/AppBar.
-    sealed class MenuSurface(Action<int,int> invoke)
+    sealed class MenuSurface(Action<int,int> invoke,Action? beforeMenu=null)
     {
         public Border Root {get;}=new(){UseLayoutRounding=true,SnapsToDevicePixels=true};
         readonly ResourceDictionary resources=new(){Source=new Uri("/GlassKit.Design;component/Controls.xaml",UriKind.Relative)};
@@ -295,7 +314,7 @@ sealed class MacMenuBar : IDisposable
         readonly Dictionary<int,TextBlock> statusText=[];
         Popup? popup;
         MenuWindow? current;
-        Indicators? last;
+        Indicators? last; MacStatusSnapshot systemStatus=default;
         FocusToken? previousFocus;
         nint ownerHandle;
         bool widgets;
@@ -309,8 +328,9 @@ sealed class MacMenuBar : IDisposable
         bool ForegroundOwned(nint hwnd)=>hwnd!=0&&(hwnd==ownerHandle||OwnsFocus(hwnd));
         internal void RememberFocus(nint hwnd){previousFocus=FocusIdentity(hwnd);keyboardFocus=true;}
         internal void ForgetFocus(){previousFocus=null;keyboardFocus=false;}
+        Button? FocusButton(bool right)=>right?statusButtons.GetValueOrDefault(5):logoButton;
         internal bool Focus(bool right){
-            var b=right?(statusButtons.GetValueOrDefault(5)??statusButtons.Values.FirstOrDefault()):logoButton;
+            var b=FocusButton(right);
             return b!=null&&Keyboard.Focus(b)!=null;
         }
         internal void RestoreFocus(){
@@ -326,17 +346,17 @@ sealed class MacMenuBar : IDisposable
             if(style==o&&available==w&&native==backdrop)return;
             Close();style=o;available=w;native=backdrop;
             kit=new(o.Theme,o.Effects,Material.Hybrid,o.Motion>0,style:o.Material);
-            Root.Background=backdrop?kit.Shell:kit.Raised;
-            Root.BorderBrush=kit.Rim;Root.BorderThickness=new Thickness(0,0,0,1);
+            Root.Background=backdrop&&!kit.Solid?kit.ClearChrome:kit.Raised;
+            Root.BorderBrush=kit.Edge;Root.BorderThickness=new Thickness(0,0,0,1);
             Root.Resources.MergedDictionaries.Clear();Root.Resources.MergedDictionaries.Add(resources);
             Root.Height=HeightDip;Root.Width=w;
-            grid=new Grid{Margin=new Thickness(8,0,8,0)};
+            grid=new Grid{Margin=new Thickness(MenuMargin,0,MenuMargin,0)};
             grid.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
             grid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-            var plan=PlanStatus(o.Bar,w-16);
+            var plan=PlanStatus(o.Bar,w-2*MenuMargin);
             var left=new Grid();
             left.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-            left.ColumnDefinitions.Add(new(){Width=GridLength.Auto,MaxWidth=Math.Max(30,Math.Min(260,w-16-plan.Shown.Sum(i=>i.Width)-90))});
+            left.ColumnDefinitions.Add(new(){Width=GridLength.Auto,MaxWidth=Math.Max(30,Math.Min(260,w-2*MenuMargin-plan.Shown.Sum(i=>i.Width)-90))});
             left.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
             logoButton=Button("GlassKit",kit.Icon("logo",18),32,()=>SystemMenu());
             logoButton.ToolTip=kit.Tip("Меню GlassKit");
@@ -364,7 +384,11 @@ sealed class MacMenuBar : IDisposable
                         default:Run(item.Id,b);break;
                     }
                 });
-                b.ToolTip=kit.Tip(item.Name);statusButtons[item.Id]=b;right.Children.Add(b);
+                if(item.Id==5){
+                    b.ToolTip=kit.Tip("Пункт управления GlassKit");
+                    AutomationProperties.SetHelpText(b,"Открывает локальный пункт управления GlassKit независимо от системных индикаторов.");
+                }else b.ToolTip=kit.Tip(item.Name);
+                statusButtons[item.Id]=b;right.Children.Add(b);
             }
             Root.Child=grid;
             grid.PreviewKeyDown+=(_,e)=>{
@@ -373,7 +397,7 @@ sealed class MacMenuBar : IDisposable
                 item.MoveFocus(new TraversalRequest(e.Key==Key.Left?FocusNavigationDirection.Previous:FocusNavigationDirection.Next));e.Handled=true;
             };
             KeyboardNavigation.SetTabNavigation(grid,KeyboardNavigationMode.Cycle);
-            if(last is {} state)Update(state,current,widgets);
+            if(last is {} state)Update(state,current,widgets); UpdateSystemStatus(systemStatus);
         }
         Button Button(string name,FrameworkElement child,double width,Action run,bool menu=false){
             var b=new Button{Style=(Style)resources["GlassButton"],Background=Brushes.Transparent,Foreground=kit.Text,
@@ -415,6 +439,19 @@ sealed class MacMenuBar : IDisposable
                 sound.ToolTip=kit.Tip(st.Sound is {} level?$"Glass Audio · {level.Level}%":"Glass Audio");
             }
         }
+        internal void UpdateSystemStatus(MacStatusSnapshot snapshot){
+            systemStatus=snapshot;
+            if(kit==null)return;
+            foreach(int id in new[]{20,21,22}){
+                if(!statusButtons.TryGetValue(id,out var button))continue;
+                var glyph=snapshot.Presentation(id);
+                if(button.Tag is MacStatusPresentation previous&&previous==glyph)continue;
+                button.Tag=glyph;
+                button.Content=kit.Icon(glyph.Icon,17,glyph.Active?kit.Text:kit.Secondary);
+                button.ToolTip=kit.Tip(glyph.Label);
+                AutomationProperties.SetName(button,glyph.Label);
+            }
+        }
         void SystemMenu(){
             var b=logoButton!;
             Show(b,[new("Glass Hub",()=>Run(15,b)),new("Настройки Glass Dock",()=>Run(16,b)),
@@ -454,6 +491,7 @@ sealed class MacMenuBar : IDisposable
         void Show(Button anchor,MenuEntry[] actions,string? header=null,int desiredWidth=248){
             if(popup?.IsOpen==true&&popup.PlacementTarget==anchor){Close();return;}
             Close();
+            beforeMenu?.Invoke();
             var (p,_)=CreatePopup(anchor,actions,header,desiredWidth);
             popup=p;p.IsOpen=true;
         }
@@ -471,7 +509,7 @@ sealed class MacMenuBar : IDisposable
                     HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,
                     MaxHeight=Math.Max(120,SystemParameters.WorkArea.Height-HeightDip-20)};
             }
-            var panel=new Border{Child=child,Background=kit.Raised,BorderBrush=kit.Rim,
+            var panel=new Border{Child=child,Background=kit.Raised,BorderBrush=kit.Edge,
                 BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(14)};
             Popup? p=null;
             p=new Popup{PlacementTarget=anchor,Placement=PlacementMode.Bottom,VerticalOffset=6,
@@ -516,7 +554,7 @@ sealed class MacMenuBar : IDisposable
         // Build the exact production popover without opening a native Popup or
         // sending any system input. The supplied invoke callback is synthetic.
         internal bool ReviewAdditionalPopup(string imagePath){
-            var plan=PlanStatus(style!.Bar,available-16);
+            var plan=PlanStatus(style!.Bar,available-2*MenuMargin);
             bool merged=plan.Overflow.Any(i=>i.Id==2);
             var anchor=statusButtons.GetValueOrDefault(merged?8:2);
             if(anchor==null)return false;
@@ -529,7 +567,7 @@ sealed class MacMenuBar : IDisposable
                 p.Child==null||KeyboardNavigation.GetTabNavigation(p.Child)!=KeyboardNavigationMode.Cycle||
                 AutomationProperties.GetName(rows[^1])!="Скрытые значки Windows (родной трей)"||
                 !AutomationProperties.GetHelpText(rows[^1]).Contains("внизу Windows")||
-                rows.Any(b=>AutomationProperties.GetName(b).Contains("Clipboard",StringComparison.OrdinalIgnoreCase)))return false;
+                rows.Any(b=>AutomationProperties.GetName(b).Contains("Clipboard",StringComparison.OrdinalIgnoreCase)||AutomationProperties.GetName(b)=="Пункт управления"))return false;
             // Export a genuine production WPF tree without opening a Popup HWND.
             var visual=p.Child;visual.Measure(new Size(400,600));var size=visual.DesiredSize;
             if(size.Width<1||size.Height<1)return false;
@@ -543,6 +581,23 @@ sealed class MacMenuBar : IDisposable
             rows[^1].RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
             popup=p;Close();return popup==null&&!p.IsOpen;
         }
+        // Offscreen real WPF tree: no HwndSource, Popup.Open or system action.
+        internal bool ReviewControlCenterButton(string imagePath,double dpi){
+            Root.Measure(new Size(Root.Width,HeightDip));Root.Arrange(new System.Windows.Rect(0,0,Root.Width,HeightDip));Root.UpdateLayout();
+            int pixelWidth=(int)Math.Ceiling(Root.Width*dpi/96),pixelHeight=(int)Math.Ceiling(HeightDip*dpi/96);
+            var bmp=new RenderTargetBitmap(pixelWidth,pixelHeight,dpi,dpi,PixelFormats.Pbgra32);
+            bmp.Render(Root);var encoder=new PngBitmapEncoder();encoder.Frames.Add(BitmapFrame.Create(bmp));
+            using(var file=File.Create(imagePath))encoder.Save(file);
+            if(!statusButtons.TryGetValue(5,out var b))return false;
+            WPoint origin=b.TranslatePoint(new WPoint(0,0),Root);
+            bool useful=b.IsEnabled&&b.Focusable&&b.IsTabStop&&ReferenceEquals(FocusButton(true),b)&&b.ActualWidth>=CenterWidth&&b.ActualHeight>=28&&
+                origin.X>=0&&origin.X+b.ActualWidth<=Root.Width+.5&&origin.Y>=0&&origin.Y+b.ActualHeight<=HeightDip+.5&&
+                AutomationProperties.GetName(b)=="Пункт управления"&&AutomationProperties.GetHelpText(b).Contains("GlassKit")&&
+                KeyboardNavigation.GetTabNavigation(grid)==KeyboardNavigationMode.Cycle;
+            // Direct WPF click event is a test of the actual wired action, not physical input.
+            b.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            return useful;
+        }
         internal void Close(){
             if(popup is not {} p)return;
             popup=null;p.IsOpen=false;
@@ -553,6 +608,12 @@ sealed class MacMenuBar : IDisposable
         var lines=new List<string>();
         bool ok=true;
         void Check(string n,bool pass){lines.Add((pass?"PASS ":"FAIL ")+n);ok&=pass;}
+        Check("Windows retains existing fixed icon and utility controls",DockLayout.Plan(1000,30,30,false)==new DockLayout(30,17,true));
+        Check("Mac fits 22 apps without paging by reducing icon pitch",DockLayout.Plan(900,36,22,true) is {Utilities:false,Capacity:>=22,Icon:<36});
+        Check("Mac fits typical widescreen row without unnecessary scaling",DockLayout.Plan(1300,30,12,true) is {Utilities:false,Capacity:>=12,Icon:30});
+        Check("Mac very narrow still has valid fallback paging",DockLayout.Plan(280,36,90,true) is {Utilities:false,Capacity:>0 and <29,Icon:>=20});
+        Check("Mac respects native width and safe paint bounds",DockLayout.Plan(3440,36,200,true) is {Utilities:false,Capacity:<=34,Icon:>=20});
+        Check("native Clear chrome has lighter coverage than Regular Liquid, solid Eco preserved",new[]{true,false}.All(light=>Kit.ChromeDensity(GlassStyle.Liquid,light,Effects.Glass)<SurfaceInk.Density(GlassStyle.Liquid,light,Effects.Glass)&&Kit.ChromeDensity(GlassStyle.Liquid,light,Effects.Eco)==1));
         var p=new BarPlan(AutoHideFloating:true,MacMode:true);
         Check("legacy floating hides centre",!Dock.CenterVisible(p with{MacMode=false},false,false,false,false));
         Check("permanent setting shows centre independent of Mac mode",
@@ -569,14 +630,18 @@ sealed class MacMenuBar : IDisposable
             QueriedBounds(new(-1910,12,0,1080),new("fixture",new(-1920,0,0,1080),new(-1920,0,0,1080),1.75))==new Rect(-1910,12,0,65));
         foreach(int width in new[]{430,640,1366,1920}){
             var (show,more)=PlanStatus(p,width);
-            Check($"status {width}: seven actions reachable without duplicates; Clipboard absent",
-                show.Concat(more).Select(i=>i.Id).Where(id=>id!=8).Order().SequenceEqual(new[]{1,2,3,5,6,9,10})&&
+            Check($"status {width}: ten actions reachable without duplicates; Clipboard absent",
+                show.Concat(more).Select(i=>i.Id).Where(id=>id!=8).Order().SequenceEqual(new[]{1,2,3,5,6,9,10,20,21,22})&&
                 show.Sum(i=>i.Width)<=Math.Max(0,width-170)&&
                 (more.Length==0||show.Any(i=>i.Id==8)));
         }
         Check("Mac chevron advertises a local additional menu, not native Explorer",
             PlanStatus(p,1366).Shown.Single(i=>i.Id==2).Name=="Дополнительно"&&
             RouteStatus(2)==StatusRoute.Additional&&RouteStatus(8)==StatusRoute.More&&RouteStatus(6)==StatusRoute.Invoke);
+        Check("network, Bluetooth and battery independent and individually hideable",PlanStatus(p with{Network=false},1366).Shown.All(i=>i.Id!=20)&&PlanStatus(p with{Bluetooth=false},1366).Shown.All(i=>i.Id!=21)&&PlanStatus(p with{Battery=false},1366).Shown.All(i=>i.Id!=22)&&PlanStatus(p,1366).Shown.Any(i=>i.Id==20)&&PlanStatus(p,1366).Shown.Any(i=>i.Id==21)&&PlanStatus(p,1366).Shown.Any(i=>i.Id==22));
+        Check("no internet profile is not asserted as all network disconnected",new MacStatusSnapshot(MacNetwork.Disconnected,MacBluetooth.Unknown).Presentation(20).Label.Contains("профиль"));
+        Check("battery indicator differentiates 25 and 85 percent",new MacStatusSnapshot(MacNetwork.Unknown,MacBluetooth.Unknown,25).Presentation(22).Icon!=new MacStatusSnapshot(MacNetwork.Unknown,MacBluetooth.Unknown,85).Presentation(22).Icon);
+        Check("Bluetooth absent, unknown and off are never labelled active",new[]{MacBluetooth.Missing,MacBluetooth.Unknown,MacBluetooth.Off}.All(b=>!new MacStatusSnapshot(MacNetwork.Unknown,b).Presentation(21).Active));
         var directUtilities=PlanAdditional([],true);
         Check("Additional menu contains real utilities and only final native tray handoff, no Clipboard",
             directUtilities.Select(i=>i.Id).SequenceEqual(new[]{15,16,13,2})&&directUtilities[^1].Detail=="Откроется внизу Windows");
@@ -591,7 +656,7 @@ sealed class MacMenuBar : IDisposable
         Check("keyboard menu policy: Escape dismisses, arrows navigate, no unrelated keys intercepted",
             DismissMenuKey(Key.Escape)&&!DismissMenuKey(Key.Enter)&&MoveMenuKey(Key.Up)==FocusNavigationDirection.Previous&&
             MoveMenuKey(Key.Down)==FocusNavigationDirection.Next&&MoveMenuKey(Key.Tab)==null);
-        foreach(int width in new[]{430,1366}){
+        foreach(int width in new[]{206,236,430,1366}){
             var calls=new List<int>();var menu=new MenuSurface((id,_)=>calls.Add(id));
             menu.Set(new Options{Theme=Theme.Dark,Material=GlassStyle.Liquid,Bar=p,Motion=0},width,false);
             Check($"local top additional popover {width}: bottom anchor, click-away policy, keyboard cycle, actual explicit handoff only",
@@ -601,12 +666,60 @@ sealed class MacMenuBar : IDisposable
         var hiddenWide=PlanStatus(hidden,1366);
         var hiddenNarrow=PlanStatus(hidden,220);
         Check("disabled status actions stay disabled even in overflow",
-            hiddenWide.Shown.Concat(hiddenWide.Overflow).Select(i=>i.Id).Where(id=>id!=8).Order().SequenceEqual(new[]{10})&&
-            hiddenNarrow.Shown.Concat(hiddenNarrow.Overflow).Select(i=>i.Id).Where(id=>id!=8).Order().SequenceEqual(new[]{10}));
+            hiddenWide.Shown.Concat(hiddenWide.Overflow).Select(i=>i.Id).Where(id=>id!=8).Order().SequenceEqual(new[]{5,10})&&
+            hiddenNarrow.Shown.Concat(hiddenNarrow.Overflow).Select(i=>i.Id).Where(id=>id!=8).Order().SequenceEqual(new[]{5,10}));
         var noticesOnly=PlanStatus(hidden with{Notices=true},1366).Shown.SingleOrDefault(i=>i.Id==9);
         Check("notifications-only status is a bell, not a clock",noticesOnly?.Icon=="bell");
         var noTray=PlanStatus(p with{Tray=false},1366);
-        Check("master tray opt-out removes all status items including clock",noTray.Shown.Select(i=>i.Id).SequenceEqual(new[]{1,10}));
+        Check("master tray opt-out hides actual status items while keeping local Control Center",noTray.Shown.Select(i=>i.Id).SequenceEqual(new[]{1,10,5}));
+        foreach(int width in new[]{190,220,260,300,430,640,1366})
+        foreach(var flags in new[]{p,p with{Network=false,Bluetooth=false,Battery=false},hidden,p with{Tray=false},hidden with{Tray=false}}){
+            var plan=PlanStatus(flags,width);
+            var ids=plan.Shown.Concat(plan.Overflow).Where(x=>x.Id!=8).Select(x=>x.Id).ToArray();
+            var expected=new List<int>{5,10};
+            if(flags.Widgets)expected.Add(1);
+            if(flags.Tray){
+                if(flags.Overflow)expected.Add(2);
+                if(flags.Language)expected.Add(3);
+                if(flags.Volume)expected.Add(6);
+                if(flags.Clock||flags.Date||flags.Notices)expected.Add(9);
+                if(flags.Network)expected.Add(20);
+                if(flags.Bluetooth)expected.Add(21);
+                if(flags.Battery)expected.Add(22);
+            }
+            Check($"local CC direct and all enabled actions reachable: {width}/{flags.Tray}/{flags.Network}/{flags.Widgets}",
+                plan.Shown.Count(i=>i.Id==5)==1&&plan.Overflow.All(i=>i.Id!=5)&&
+                ids.Order().SequenceEqual(expected.Order())&&plan.Shown.Sum(i=>i.Width)<=width-120&&
+                (plan.Overflow.Length!=0)==plan.Shown.Any(i=>i.Id==8));
+        }
+        foreach(double scale in new[]{1d,1.25,1.5,1.75,2d}){
+            int minPixels=(int)Math.Ceiling(MinMenuWidthDip*scale);
+            Check($"minimum top-bar geometry at {scale:0.00} DPI scale",
+                FitsMenuWidth(minPixels,scale)&&!FitsMenuWidth(minPixels-1,scale)&&
+                !FitsMenuWidth(0,scale)&&PlanStatus(p,MinMenuWidthDip-2*MenuMargin).Shown.Any(i=>i.Id==5)&&
+                PlanStatus(p,MinMenuWidthDip-2*MenuMargin-1).Shown.Length==0);
+        }
+        Check("physically impossible or unavailable top bar retains requested Mac and effective Windows fallback",
+            !FitsMenuWidth(0,1)&&!FitsMenuWidth(100,double.NaN)&&
+            ShellModeStatus.Resolve(true,false,false) is {RequestedMac:true,Mode:ShellPresentation.WindowsFallback});
+        // Old profiles keep their exact status settings. No new required JSON field.
+        var oldOptions=new Options{Bar=p with{Tray=false,Network=false,Bluetooth=false,Battery=false}};
+        var oldJson=System.Text.Json.JsonSerializer.Serialize(oldOptions);
+        var roundTrip=Options.Read(oldJson);
+        Check("legacy status-disabled profile remains unchanged and still has local CC",roundTrip.Bar==oldOptions.Bar&&
+            PlanStatus(roundTrip.Bar,220).Shown.Any(i=>i.Id==5));
+        foreach(var theme in new[]{Theme.Light,Theme.Dark})
+        foreach(double dpi in new[]{96d,144d,168d})
+        foreach(var configuration in new[]{(Name:"NoStatuses",Plan: p with{Network=false,Bluetooth=false,Battery=false},Width:640),
+            (Name:"NoTray",Plan:p with{Tray=false},Width:430),(Name:"Compact",Plan:p,Width:236),(Name:"Min",Plan:p,Width:206)}){
+            var calls=new List<int>();var view=new MenuSurface((id,_)=>calls.Add(id));
+            view.Set(new Options{Theme=theme,Material=GlassStyle.Liquid,Bar=configuration.Plan,Motion=0},configuration.Width,false);
+            view.Update(new("РУС","17:26","24.12",new("fixture",62,false,true,"Фон",null)),new(new(0,2,"Fixture",""),"Проводник",""),true);
+            view.UpdateSystemStatus(new(MacNetwork.Online,MacBluetooth.On,76,false,false,true));
+            var imagePath=Path.Combine(folder,$"CC-{configuration.Name}-{theme}-{dpi}.png");
+            Check($"real WPF local Control Center / geometry / named focusable route {configuration.Name}/{theme}/{dpi}",
+                view.ReviewControlCenterButton(imagePath,dpi)&&calls.SequenceEqual(new[]{5}));
+        }
         var token=new FocusToken(42,123,456);
         Check("foreground token restores only while still owned and identity matches",MayRestore(token,token,true)&&!MayRestore(token,token,false)&&!MayRestore(token,token with{Pid=124},true)&&!MayRestore(token,token with{Tid=457},true)&&!MayRestore(token,null,true));
         Check("global ABN fullscreen notice lowers bar then restores topmost without deciding monitor reservation",ZOrder(true)==1&&ZOrder(false)==-1);
@@ -618,6 +731,7 @@ sealed class MacMenuBar : IDisposable
             var opts=new Options{Theme=theme,Material=material,Bar=p,Motion=0};
             visual.Set(opts,width,false);
             visual.Update(new("РУС","17:26","24.12",new("fixture",62,false,true,"Фон",null)),new(new(0,2,"Fixture",""),"Проводник",""),true);
+            visual.UpdateSystemStatus(new(MacNetwork.Online,MacBluetooth.On,76,false,false,true));
             visual.Root.Measure(new Size(width,HeightDip));visual.Root.Arrange(new System.Windows.Rect(0,0,width,HeightDip));
             var bmp=new RenderTargetBitmap(width,HeightDip,96,96,PixelFormats.Pbgra32);
             bmp.Render(visual.Root);

@@ -29,6 +29,7 @@ static class DockPolishFixture
         bool ok=true;
         void Check(string n,bool p){lock(log){log.Add((p?"PASS ":"FAIL ")+n);ok&=p;}}
         try{
+            DockWaveHitFixture.Run(Check);
             Native(Check,detail=>{lock(log)log.Add("TRACE "+detail);});
             OwnerBoundaries(Check);
             Utility(folder,Check);

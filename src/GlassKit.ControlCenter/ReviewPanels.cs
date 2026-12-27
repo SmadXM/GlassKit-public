@@ -21,8 +21,12 @@ sealed partial class Center
         window.opened=true;
         try{
             window.Show();
+            ReviewReadingMaterial(directory);
             window.Fit(window.HomeBody(window.SampleBlock),false);
             window.Record("ControlCenter",directory,"Пункт управления","Микшер  ›","Northern Lights");
+            var windowsSliders=Children<GlassSlider>(window.frame).Where(s=>AutomationProperties.GetName(s) is "Яркость" or "Громкость").ToArray();
+            bool windowsRail=windowsSliders.Length==2&&windowsSliders.All(s=>!s.Capsule&&!s.OpticalCapsule);
+            File.WriteAllText(Path.Combine(directory,"visual-mode-check.txt"),windowsRail?"PASS Windows thin slider rail":"FAIL Windows thin slider rail");
             window.inWidgets=true;window.PrepareWidgetReview();window.DrawWidgets();
             window.Record("Widgets",directory,"Виджеты","Новосибирск","Система");
             var fired=new List<Transport>();var transport=window.TransportRow(new(true,true,false,false,true,true),fired.Add);
@@ -60,6 +64,7 @@ sealed partial class Center
             window.ReviewOpening(directory);window.ReviewBehaviors(directory);
             try{window.ReviewMacPanels(directory);ReviewFocusPolicy(directory);window.ReviewFocusUi(directory);window.ReviewWeatherAttribution(directory);}
             catch(Exception e){File.WriteAllText(Path.Combine(directory,"mac-review-failure.txt"),e.ToString());throw;}
+            if(!windowsRail)throw new InvalidOperationException("Windows sliders must use the Windows thin rail, not the Mac capsule.");
             File.WriteAllText(Path.Combine(directory,"checks.txt"),"PASS real panels, month calendar, notification stack expansion, narrow/hidden/custom order, provider-only previous/pause/next, missing timeline, capture-device list/default, remembered work area/Mixed DPI, nested Esc, compact weather/order, media-only refresh preserves slider/value, changed-only/reduced-motion notifications; Mac compact grid, order/hidden/narrow layout, combined shelf and detail Escape, stable notification focus, editor focus target; Focus local mode, expiry, restart, invalid profiles, badge scope and UI controls; no notification, microphone-stream or clipboard access.");
         }finally{window.opened=false;window.Close();app.Shutdown();}
     }
@@ -102,6 +107,60 @@ sealed partial class Center
         Require(!same.HasAnimatedProperties&&modified.HasAnimatedProperties&&!changedNotices.Contains(b.Id),"Unchanged row animated or changed row did not animate");
         var later=new Border();AnimateEntry(later,[b.Id],true);Require(!later.HasAnimatedProperties,"Same change animated twice");
     }
+    static void ReviewReadingMaterial(string directory){
+        static void Require(bool good,string name){if(!good)throw new InvalidOperationException(name);}
+        var report=new List<string>();
+        double worst=double.PositiveInfinity;
+        foreach(var style in Enum.GetValues<GlassStyle>())
+        foreach(bool light in new[]{true,false})
+        foreach(var effect in new[]{Effects.Glass,Effects.Balanced,Effects.Eco}){
+            var palette=SurfaceInk.For(style,light);
+            Color Rgb(uint value)=>Color.FromRgb((byte)(value>>16),(byte)(value>>8),(byte)value);
+            var rgb=Rgb(palette.Base);
+            byte alpha=(byte)Math.Round(SurfaceInk.Density(style,light,effect)*255);
+            var regular=Color.FromArgb(alpha,rgb.R,rgb.G,rgb.B);
+            bool reading=style==GlassStyle.Liquid&&effect!=Effects.Eco;
+            var inks=new[]{Rgb(palette.Text),Rgb(reading?Kit.ReadingSecondaryRgb(!light):palette.Subtle),
+                Kit.ColorOf(reading?(light?"143B67":"D7E8FC"):(light?"0A56B5":"A5D1FF"))};
+            byte selected=MinimumReadingCoverage(regular,inks);
+            Require(selected>=alpha,"Mac reading film must not be thinner than Regular");
+            foreach(var backdrop in new[]{Colors.Black,Colors.White,Kit.ColorOf("8A7B91"),Kit.ColorOf("C8B3A1"),Kit.ColorOf("68818A")}){
+                var composed=ComposeReadingFilm(regular,backdrop,selected);
+                foreach(var ink in inks){
+                    var ratio=ModelContrast(ink,composed);worst=Math.Min(worst,ratio);
+                    Require(ratio>=4.5,$"Mac reading ink {style}/{light}/{effect}: {ratio:F3}");
+                }
+            }
+            if(selected>alpha){
+                bool previousFails=new[]{Colors.Black,Colors.White}.Any(bg=>inks.Any(ink=>
+                    ModelContrast(ink,ComposeReadingFilm(regular,bg,selected-1))<4.5));
+                Require(previousFails,"Coverage must stop at first readable byte");
+            }
+            var k=new Kit(light?Theme.Light:Theme.Dark,effect,Material.Hybrid,false,style:style);
+            var normalText=k.Text;var normalSecondary=k.Secondary;var link=ReadingLink(k);
+            Require(ReferenceEquals(PanelBackground(k,false,true,link),k.Solid?k.Raised:k.Shell),"Windows material changed");
+            Require(ReferenceEquals(PanelBackground(k,true,false,link),k.Raised),"Mac no-backdrop fallback changed");
+            k.SetLiquidReadingInk(true);link=ReadingLink(k);
+            if(k.Solid)Require(!k.LiquidReadingInk&&ReferenceEquals(PanelBackground(k,true,true,link),k.Raised),"Eco/accessibility fallback changed");
+            else if(style!=GlassStyle.Liquid)Require(!k.LiquidReadingInk&&ReferenceEquals(PanelBackground(k,true,true,link),k.Shell),"Frosted/Graphite changed outside Liquid scope");
+            else{
+                Require(k.LiquidReadingInk&&ReferenceEquals(k.Text,normalText),"Only the reading secondary may change");
+                Require(k.Secondary is SolidColorBrush changed&&changed.Color==Rgb(Kit.ReadingSecondaryRgb(k.Dark)),"Reading secondary mismatch");
+                Require(link is SolidColorBrush readingLink&&readingLink.Color==inks[2],"Reading link mismatch");
+                Require(PanelBackground(k,true,true,link) is SolidColorBrush actual&&actual.Color.A==selected,"Mac reading film does not match model");
+            }
+            k.SetLiquidReadingInk(false);
+            Require(!k.LiquidReadingInk&&ReferenceEquals(k.Text,normalText)&&ReferenceEquals(k.Secondary,normalSecondary)&&ReferenceEquals(k.Muted,normalSecondary),"Original Windows ink not restored");
+            if(reading&&effect==Effects.Glass)Require(selected<=184,"Liquid Regular reading film unexpectedly opaque");
+            report.Add($"{style}/{(light?"Pearl":"Twilight")}/{effect}: regular {alpha}; reading {selected}; Windows unchanged");
+        }
+        var high=new Kit(Theme.Dark,Effects.Glass,Material.Hybrid,false,highContrast:true);
+        high.SetLiquidReadingInk(true);
+        Require(!high.LiquidReadingInk&&ReferenceEquals(PanelBackground(high,true,true,high.Accent),high.Raised)&&!high.Motion,"High Contrast fallback changed");
+        report.Add($"PASS modeled minimum foreground contrast {worst:F3}:1 over deterministic RGB backgrounds; not physical DWM sampling");
+        File.WriteAllLines(Path.Combine(directory,"reading-material-check.txt"),report);
+    }
+
     static IEnumerable<T> Children<T>(DependencyObject root) where T:DependencyObject{
         if(root is T value)yield return value;
         for(int i=0;i<VisualTreeHelper.GetChildrenCount(root);i++)

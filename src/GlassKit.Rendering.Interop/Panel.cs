@@ -10,7 +10,10 @@ public readonly record struct Box(float X, float Y, float W, float H)
 public enum Shape { Fill, Outline, Line, Gradient }
 public enum Font { Title = 4, Caption, Value, Device, CenterValue = 11, CenterCaption = 12 }
 public enum Role { Button, IconButton, Toggle, Slider, Dropdown, Option }
-public record Control(int Id, Role Role, string Name, Box Bounds, bool Enabled = true, int Value = 0);
+public record Control(int Id, Role Role, string Name, Box Bounds, bool Enabled = true, int Value = 0)
+{
+    public string? AutomationKey {get;init;}
+}
 
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct Command
@@ -157,6 +160,9 @@ public abstract partial class Panel
     private void Drag(Control c, float x) => Change(c.Id, Math.Clamp((int)Math.Round((x - c.Bounds.X - 8) * 100 / (c.Bounds.W - 16)), 0, 100));
     private int Input(uint m, nint a, nint b)
     {
+        // Reject stale keyed UIA requests before any pointer hook can alter
+        // interaction state. The HWND dispatcher is the authority on current slots.
+        if(m==0x8014&&!AcceptAutomationAction((int)a,(int)((long)a>>32)))return 0;
         float x = ((short)b - pad) / scale, y = ((short)(b >> 16) - pad) / scale;
         if(Pointer(m,(int)a,x,y) is int handled)return handled;
         int key = (int)a;

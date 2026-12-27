@@ -13,7 +13,12 @@ sealed partial class Center
         var normal=HomeBody(SampleBlock);Fit(normal,false);UpdateLayout();
         var pair=Children<Grid>(normal).SingleOrDefault(g=>AutomationProperties.GetName(g)=="Связь и быстрые действия");
         Require(pair!=null&&pair.ColumnDefinitions.Count==3,"Mac compact two-column layout missing");
+        Require(Height<=500,$"Mac compact control panel must fit 500 DIP, actual {Height:F0} DIP");
+        var macSliders=Children<GlassSlider>(normal).Where(s=>AutomationProperties.GetName(s) is "Яркость" or "Громкость").ToArray();
+        Require(macSliders.Length==2&&macSliders.All(s=>s.Capsule&&s.OpticalCapsule),"Mac panel must use the optical rounded rail, not the Windows thin rail");
         Record("MacControlCenter",directory,"Пункт управления","Wi-Fi","Bluetooth","Не беспокоить","Ночной свет","Звук","Дисплей","Northern Lights");
+        Fit(HomeBody(k=>k=="quiet"?FocusTile():SampleBlock(k)),false);
+        Record("MacControlCenterFocus",directory,"Пункт управления","Фокус","Ночной свет","Northern Lights");
         Width=320;options=new CenterOptions{Order=["volume","quiet","media","bluetooth","night","network","brightness"],Hidden=["bluetooth","media"]};
         var small=HomeBody(SampleBlock);Fit(small,false);UpdateLayout();
         var allLabels=Children<TextBlock>(small).Select(t=>t.Text).ToArray();
@@ -25,6 +30,7 @@ sealed partial class Center
         folded.Clear();seenGroups.Clear();reviewNotices=[new(7,stamp,"fixture","GlassKit","Проверка полки","Тестовое уведомление",null)];
         DrawInbox();UpdateLayout();
         Record("MacNotificationShelf",directory,"Уведомления","Проверка полки","Виджеты","Новосибирск");
+        Require(Height<=850,$"Mac compact notification shelf must fit 850 DIP, actual {Height:F0} DIP");
         // Each repeated action name is tied to the exact notification identity.
         var firstOpen=Children<Button>(frame).First(b=>AutomationProperties.GetName(b)=="Раскрыть текст");
         Require(AutomationProperties.GetAutomationId(firstOpen)=="notice:7:expand","Mac shelf focus identity missing on notification action");

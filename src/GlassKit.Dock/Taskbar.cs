@@ -11,6 +11,10 @@ sealed partial class Dock
         if(request.Command!="taskbar"||request.Link?.Bar is not {} p||
             p.Height is <48 or >60||p.Icon is <26 or >36||p.Intensity is <0 or >2||
             p.Margin is <14 or >24||p.Motion is not (0 or 100)||p.CenterPinHotkey is <0 or >3||p.Corners!=p.Corners?.Checked())return;
+        if(request.Baseline?.Bar is {} baseline){
+            try{p=SettingsTransaction.Merge(Plan,baseline,p);}
+            catch(IOException){return;}
+        }
         // A failed new registration is not saved. Restore our previous chord
         // before reporting failure; Windows keeps any shortcut we do not own.
         if(!full&&!p.ReserveSpace&&p.AutoHideFloating&&!p.KeepCenterVisible&&
@@ -37,7 +41,7 @@ sealed partial class Dock
     readonly DispatcherTimer minute=new();
     Indicators status=Live.Read();
     int widgetWidth,trayWidth,trayMoreX;
-    bool trayOverflowSuspended,trayOverflowSensorBlocked;
+    bool trayOverlapsFlyout,trayOverflowSensorBlocked;
     Control[] trayItems=[],trayMore=[];
     Edge? widgets,tray;
     readonly List<Thread> edgeThreads=[];
@@ -102,11 +106,14 @@ sealed partial class Dock
         (int Id,string Name,int Width)[] order=[
             (2,"Скрытые значки Windows",34),(6,"Glass Audio",37),(5,"Glass Control Center",37),
             (3,"Выбор раскладки",48),(9,"Календарь и уведомления",91)];
-        const int padding=10,moreWidth=32,clockWidth=91;
+        const int moreWidth=32,clockWidth=91,minPadding=6;
+        int padding=10;
         var direct=new List<(int Id,string Name,int Width)>();
         var missing=new List<(int Id,string Name,int Width)>();
         if(order.Sum(i=>i.Width)+2*padding<=limit)direct.AddRange(order);
-        else if(limit>=clockWidth+moreWidth+2*padding){
+        else if(limit>=clockWidth+moreWidth+2*minPadding){
+            // Preserve full clock and an explicit, focusable overflow at 135–142 DIP.
+            padding=Math.Min(padding,(limit-clockWidth-moreWidth)/2);
             int remaining=limit-clockWidth-moreWidth-2*padding;
             var selected=new HashSet<int>();
             // Keep the Windows overflow affordance and the language beside the
@@ -120,11 +127,10 @@ sealed partial class Dock
             direct.Add((8,"Ещё · действия GlassKit",moreWidth));direct.Add(order[^1]);
             missing.AddRange(order.Where(i=>i.Id!=9&&!selected.Contains(i.Id)));
         }else{
-            // Extremely small work area: reserve the whole useful cell for
-            // time/calendar rather than lay out partial hit targets.
-            var clock=order[^1];
-            direct.Add((clock.Id,clock.Name,Math.Min(clock.Width,limit-2*padding)));
-            missing.AddRange(order.Take(order.Length-1));
+            // One useful hit target, not a calendar island that strands four commands.
+            // Time remains visible inside the combined affordance; the calendar is a real menu row.
+            direct.Add((8,"Ещё · часы и системные действия",limit-2*padding));
+            missing.AddRange(order);
         }
         int x=padding;
         var items=new List<Control>(direct.Count);
@@ -137,7 +143,7 @@ sealed partial class Dock
         using var ready=new ManualResetEventSlim();
         Edge? created=null;
         var thread=new Thread(()=>{
-            using var edge=new Edge(kind,(id,x)=>Ui.BeginInvoke(()=>SystemAction(id,x)),
+            using var edge=new Edge(kind,(id,x,keyboardFrom)=>Ui.BeginInvoke(()=>{if(!MacActive)SystemAction(id,x,keyboardFrom);}),
                 ()=>Ui.BeginInvoke(ScheduleFloatingHide));
             created=edge;ready.Set();edge.Run(hidden:true,hosted:true);
         }){IsBackground=true,Name=kind==3?"Dock · виджеты":"Dock · системная область"};
@@ -150,7 +156,7 @@ sealed partial class Dock
     }
     void ShowEdges(){
         if(MacActive){
-            trayOverflowSuspended=trayOverflowSensorBlocked=false;widgets?.Update(null,false);tray?.Update(null,false);
+            trayOverlapsFlyout=trayOverflowSensorBlocked=false;widgets?.Update(null,false);tray?.Update(null,false);
             status=Live.Read();UpdateMacVisual();
             language.Start();
             var time=DateTime.Now;minute.Interval=TimeSpan.FromMilliseconds(60040-time.Second*1000-time.Millisecond);minute.Start();
@@ -172,7 +178,7 @@ sealed partial class Dock
             UpdateTray();
 
             language.Start();
-        }else{trayOverflowSuspended=trayOverflowSensorBlocked=false;language.Stop();tray?.Update(null,false);}
+        }else{trayOverlapsFlyout=trayOverflowSensorBlocked=false;language.Stop();tray?.Update(null,false);}
         if(trayWidth>0||weatherKey!=null){
             var clock=DateTime.Now;
             minute.Interval=TimeSpan.FromMilliseconds(60040-clock.Second*1000-clock.Millisecond);
@@ -181,28 +187,25 @@ sealed partial class Dock
     }
     void UpdateTray(bool slide=false){
         if(hiding||full)return;
-        if(MacActive){trayOverflowSuspended=trayOverflowSensorBlocked=false;UpdateMacVisual();return;}
-        if(trayWidth==0||tray==null){trayOverflowSuspended=trayOverflowSensorBlocked=false;return;}
+        if(MacActive){trayOverlapsFlyout=trayOverflowSensorBlocked=false;UpdateMacVisual();return;}
+        if(trayWidth==0||tray==null){trayOverlapsFlyout=trayOverflowSensorBlocked=false;return;}
         // Sample currently verified Explorer bounds even after a queued HIDE/DESTROY:
         // a replacement popup could already be visible. Never trust a stale event.
         var popup=Overflow.VisibleBounds(out nint active);
         observedOverflow=active;int center=Center(trayWidth,false);
         status=status with{Unseen=unseen,Sound=audio?.Master??direct,OverflowOpen=popup!=null,FocusActive=focusActive};
-        bool suspend=OverflowPlacement.Suspends(center,pin.Y,trayWidth,Height,monitor.Scale,popup);
-        bool blockWake=suspend||OverflowPlacement.WakeCollides(center,trayWidth,monitor.Scale,monitor.Full,popup);
-        bool suspendChanged=suspend!=trayOverflowSuspended,wakeChanged=blockWake!=trayOverflowSensorBlocked;
-        trayOverflowSuspended=suspend;trayOverflowSensorBlocked=blockWake;
+        bool overlap=OverflowPlacement.Intersects(center,pin.Y,trayWidth,Height,monitor.Scale,popup);
+        bool blockWake=overlap||OverflowPlacement.WakeCollides(center,trayWidth,monitor.Scale,monitor.Full,popup);
+        bool ended=trayOverlapsFlyout&&!overlap,wakeChanged=blockWake!=trayOverflowSensorBlocked;
+        trayOverlapsFlyout=overlap;trayOverflowSensorBlocked=blockWake;
         if(wakeChanged&&Floating)UpdateFloatingSensors(pin);
-        if(suspendChanged){
-            if(suspend)tray.Update(null,false);
-            else ScheduleFloatingHide();
-        }
-        if(suspend)return;
-        // Normal anchor only, with the original floating visibility policy.
-        tray.Update(new(Config,status,trayWidth,trayItems,center,pin.Y),Motion,!Floating||floatingShown[2],slide);
+        if(ended)ScheduleFloatingHide();
+        // Always render the normal strip. On intersection only our own native window
+        // yields z-order; uncovered controls (including the chevron) remain interactive.
+        tray.Update(new(Config,status,trayWidth,trayItems,center,pin.Y,overlap?active:0),Motion,!Floating||floatingShown[2],slide);
     }
     void HideEdges(){
-        trayOverflowSuspended=trayOverflowSensorBlocked=false;
+        trayOverlapsFlyout=trayOverflowSensorBlocked=false;
         minute.Stop();language.Stop();
         widgets?.Update(null,!full&&Motion);tray?.Update(null,!full&&Motion);
     }
@@ -226,8 +229,8 @@ sealed partial class Dock
             case 19:PostQuitMessage(0);break;
         }
     }
-    void SystemAction(int id,int x){
-        if(hiding||full||Fullscreen(monitor)||!MacActive&&trayOverflowSuspended&&id==2)return;
+    void SystemAction(int id,int x,nint keyboardFrom=0){
+        if(hiding||full||Fullscreen(monitor))return;
         if(WeatherSourceAction(id,uri=>GlassKit.Design.WeatherReferences.Open(uri)))return;
         if(Floating&&id is 1 or 2 or 5 or 6 or 7 or 8 or 9)floatingPopupUntil=Environment.TickCount64+1800;
         dwell.Stop();
@@ -235,9 +238,10 @@ sealed partial class Dock
         if((id==3&&open==":language:")||(id==8&&open==":tray-more:")){DismissCard();return;}
         DismissCard();
         if(id==8){
+            Overflow.Close();
             if(trayMore.Length>0){
                 trayMoreX=x;
-                PresentCard(new(new(":tray-more:","Ещё",Environment.ProcessPath!),[],false,TrayActions:trayMore),true,x);
+                PresentCard(new(new(":tray-more:","Ещё",Environment.ProcessPath!),[],false,TrayActions:trayMore),true,x,keyboardFrom:keyboardFrom);
             }
             return;
         }

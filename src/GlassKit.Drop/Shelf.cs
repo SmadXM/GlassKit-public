@@ -1,6 +1,6 @@
 namespace GlassKit.Drop;
 
-internal enum ShelfState { File, Folder, Missing, Unavailable }
+internal enum ShelfState { File, Folder, Missing, Unavailable, Checking }
 internal sealed record Entry(string Path,bool Pinned=false);
 internal sealed class Shelf
 {

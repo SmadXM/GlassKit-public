@@ -10,9 +10,22 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if(args is ["--audio-lookup",var lookup]){Environment.ExitCode=AudioLookupCheck.Run(lookup);return;}
+        if(args is ["--hub-reopen"]){HubReopenCheck.Run().GetAwaiter().GetResult();HubReopenUi.Run();return;}
+        if(args is ["--module-startup"]){ModuleStartupCheck.Run().GetAwaiter().GetResult();return;}
+        if(args is ["--startup-exit-fixture"]){Environment.ExitCode=23;return;}
+        if(args is ["--startup-guard-failure-fixture"]){Environment.ExitCode=3;return;}
+        if(args is ["--startup-delayed-exit-fixture"]){Thread.Sleep(800);Environment.ExitCode=23;return;}
+        if(args is ["--hub-forward-fixture",var fixturePipe,var flag]){Environment.ExitCode=HubReopenCheck.Send(fixturePipe,flag);return;}
+        if(args is ["--shell-modes"]){ShellModeCheck.Run();return;}
+        if(args is ["--shell-effective"]){ShellEffectiveCheck.Run();return;}
+        if(args is ["--settings-reliability"]){SettingsReliabilityCheck.Run();return;}
+        if(args is ["--settings-latency",var fixtureRoot]){SettingsLatencyCheck.Run(fixtureRoot);return;}
         if(args is ["--ux-hub",var ux]){HubFindCheck.Run(ux);return;}
         if(args is ["--optics",var output]){OpticalCheck.Run(output);return;}
         if(args is ["--styles",var folder]){StyleCheck.Run(folder);return;}
+        if(args is ["--feature-bundle-meta",var bundle]){FeatureModuleCheck.RunBundle(bundle);return;}
+        if(args is ["--feature-old-bundle-reject",var predecessor]){FeatureModuleCheck.RunOldBundle(predecessor);return;}
         if (!Environment.Is64BitProcess || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
             throw new PlatformNotSupportedException("Windows 11 x64 required.");
 

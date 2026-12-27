@@ -56,6 +56,7 @@ sealed partial class Center
             Require(collapsed&&!Wheel(calendarUi!.Panel,120)&&month==new DateTime(2026,3,1),"Collapsed calendar does not consume shelf wheel");
             Find("Развернуть календарь").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));UpdateLayout();
             Require(!collapsed&&calendarUi!.Days!.Children.Count==42,"Expand after wheel remains correct");
+            ReviewCalendarPickers(directory);
             System.IO.File.WriteAllText(System.IO.Path.Combine(directory,"CalendarWheel.txt"),"PASS month/year/day local; 42 cells fixed height; partial 120 detents, opposite cancellation, two steps, boundaries, noncalendar scroll unaffected, collapsed pass-through, notification refresh retains calendar; reduced motion; native calendar action covered by existing ShellActions fixture.");
         }catch(Exception e){System.IO.File.WriteAllText(System.IO.Path.Combine(directory,"CalendarReviewFailure.txt"),e.ToString());throw;}finally{CultureInfo.CurrentCulture=oldCulture;inNotifications=false;reviewNotices=null;frame.Child=viewport;}
     }

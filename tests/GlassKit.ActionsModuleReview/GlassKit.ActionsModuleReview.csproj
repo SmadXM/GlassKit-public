@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <UseWPF>true</UseWPF>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/GlassKit.Actions/ActionsSession.cs" Link="ActionsSession.cs"/>
+    <Compile Include="../../src/GlassKit.Actions/ActionsPane.cs" Link="ActionsPane.cs"/>
+    <ProjectReference Include="../../src/GlassKit.Core/GlassKit.Core.csproj" />
+    <ProjectReference Include="../../src/GlassKit.Design/GlassKit.Design.csproj" />
+  </ItemGroup>
+</Project>

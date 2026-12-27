@@ -17,7 +17,6 @@ internal static class DockInteractionFixture{
     [DllImport("user32")]static extern nint SetFocus(nint hwnd);
     [DllImport("user32")]static extern nint GetActiveWindow();
     [DllImport("user32")]static extern nint SetActiveWindow(nint hwnd);
-    [DllImport("user32")]static extern bool SetWindowPos(nint h,nint after,int x,int y,int width,int height,uint flags);
     [DllImport("user32")]static extern nint SendMessageW(nint hwnd,uint msg,nint wp,nint lp);
     internal static int Run(string directory){
         var dir=Path.GetFullPath(directory);
@@ -33,7 +32,7 @@ internal static class DockInteractionFixture{
                 var name=new StringBuilder(160);
                 if(!GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),2,name,name.Capacity*2,out _)||name.ToString()!=desktop)throw new IOException("Private desktop not verified");
                 Check("named non-input desktop before window creation",true);
-                Native(Check);Tray(Check);OverflowPlacement.Review(Check);Card.ReviewQuickPointer(handle,Check);
+                Native(Check);DockFloatingRetryFixture.Run(Check);Tray(Check);LanguageRequest(Check);Card.ReviewFixtureLanguageFailure(Check);OverflowPlacement.Review(Check);Card.ReviewQuickPointer(handle,Check);DockFocusIdentityFixture.Run(handle,dir,Check);
             }catch(Exception e){Check("unexpected "+e.GetType().Name+": "+e.Message,false);}
         });
         thread.SetApartmentState(ApartmentState.STA);thread.Start();thread.Join();if(handle!=0)CloseDesktop(handle);
@@ -90,28 +89,72 @@ internal static class DockInteractionFixture{
         Wheel(60);check("second app receives its own complete detent",actions.Count==2&&actions[^1]==("next",1));
         Wheel(-30);time+=1000;Wheel(-90);check("expired gesture has no leftover",actions.Count==2);
         target=null;Wheel(30);target="next";Wheel(-120);check("disabled target clears fraction; reverse wheel is exact",actions.Count==3&&actions[^1]==("next",-1));
-        // Two windows on this non-input desktop, not Explorer. Apply our real
-        // collision decision to the test tray only. No global input or shell mutation.
-        bool placed=SetWindowPos(dock.Handle,0,500,482,220,72,0x54)&&SetWindowPos(other.Handle,0,485,355,245,200,0x54);
-        if(!placed||!GetWindowRect(dock.Handle,out var rest)||!GetWindowRect(other.Handle,out var popup)){check("private overlap fixture setup",false);return;}
-        int mid=rest.L+rest.Width/2,hides=0,shows=0;bool suspended=false;
-        bool Apply(Rect? actual){
-            bool next=OverflowPlacement.Suspends(mid,rest.B,rest.Width,rest.Height,1,actual);
-            if(next==suspended)return true;
-            suspended=next;if(next)hides++;else shows++;
-            return SetWindowPos(dock.Handle,0,0,0,0,0,next?0x97u:0x57u);
+        TrayStripContinuityFixture.Run(check);
+    }
+    static void LanguageRequest(Action<string,bool> check){
+        // Own private HWND refuses every language request before DefWindowProc.
+        // Never set the system layout; the deliberately different HKL is a synthetic value.
+        using var target=new HwndSource(new HwndSourceParameters("Private keyboard request"){
+            Width=180,Height=80,PositionX=40,PositionY=60,WindowStyle=0x10CF0000});
+        int posts=0;target.AddHook((nint h,int m,nint w,nint l,ref bool handled)=>{
+            if(m==0x50){posts++;handled=true;}return 0;
+        });
+        var initial=Live.GetKeyboardLayout(GetWindowThreadProcessId(target.Handle,out _));
+        if(initial==0){check("private HWND has a queryable layout",false);return;}
+        var desired=initial^(nint)0x10000;
+        var dispatcher=Dispatcher.CurrentDispatcher;
+        void Drain(){
+            var frame=new DispatcherFrame();
+            dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(()=>frame.Continue=false));
+            Dispatcher.PushFrame(frame);
         }
-        check("separate fixture HWNDs: suspend own tray without moving either rectangle",Apply(popup)&&suspended&&!IsWindowVisible(dock.Handle)&&GetWindowRect(dock.Handle,out var after)&&after==rest&&GetWindowRect(other.Handle,out var still)&&still==popup&&IsWindowVisible(other.Handle));
-        Rect replacement=default;
-        bool replaced=SetWindowPos(other.Handle,0,0,0,0,0,0x97)&&SetWindowPos(card.Handle,0,popup.L+1,popup.T,popup.Width,popup.Height,0x54)&&GetWindowRect(card.Handle,out replacement);
-        check("repeated sample and stale hide while a replacement fixture HWND is visible never reveal",replaced&&Apply(popup)&&Apply(replacement)&&hides==1&&shows==0&&!IsWindowVisible(dock.Handle)&&!IsWindowVisible(other.Handle)&&IsWindowVisible(card.Handle));
-        check("native close restores exact original tray once",SetWindowPos(card.Handle,0,0,0,0,0,0x97)&&Apply(null)&&Apply(null)&&shows==1&&IsWindowVisible(dock.Handle)&&GetWindowRect(dock.Handle,out var final)&&final==rest);
-        check("second native activation and close repeat without anchor drift",Apply(popup)&&Apply(null)&&hides==2&&shows==2&&GetWindowRect(dock.Handle,out final)&&final==rest);
-        check("non-overlapping shell rectangle leaves own tray visible",Apply(popup with {B=rest.T})&&hides==2&&shows==2&&IsWindowVisible(dock.Handle));
+        KeyboardSwitchOutcome Attempt(nint layout,bool cachedActive,bool current=true,int expectedThread=0,int expectedPid=0){
+            // Use one bounded dispatcher pump to process the real private HWND message.
+            var task=KeyboardChoice.RequestAsync(target.Handle,new(layout,"fixture","fixture",cachedActive),()=>current,expectedThread,expectedPid);
+            var frame=new DispatcherFrame();
+            var timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(2)};
+            timer.Tick+=(_,_)=>frame.Continue=false;timer.Start();
+            _=task.ContinueWith(_=>dispatcher.BeginInvoke(new Action(()=>frame.Continue=false)),TaskScheduler.Default);
+            Dispatcher.PushFrame(frame);timer.Stop();Drain();
+            if(!task.IsCompleted)throw new IOException("Private language request timed out");
+            return task.GetAwaiter().GetResult();
+        }
+        var same=Attempt(initial,false);
+        check("stale inactive flag cannot send an unnecessary native layout request",same==KeyboardSwitchOutcome.Confirmed&&posts==0);
+        int before=posts;
+        var denied=Attempt(desired,true);
+        check("stale active flag still sends one request; denied HWND reports unconfirmed",denied==KeyboardSwitchOutcome.Unconfirmed&&posts==before+1);
+        before=posts;
+        var ignored=Attempt(desired,false);
+        check("real ignored layout request reports unconfirmed rather than silent cancellation",ignored==KeyboardSwitchOutcome.Unconfirmed&&posts==before+1);
+        before=posts;
+        var cancelled=Attempt(desired,false,false);
+        check("cancelled menu generation makes no request",cancelled==KeyboardSwitchOutcome.Cancelled&&posts==before);
+        before=posts;
+        var mismatch=Attempt(desired,false,expectedPid:Environment.ProcessId+1);
+        check("changed HWND owner identity makes no native request",mismatch==KeyboardSwitchOutcome.Unavailable&&posts==before);
+        check("private refused requests never change fixture thread layout",Live.GetKeyboardLayout(GetWindowThreadProcessId(target.Handle,out _))==initial);
     }
     static void Tray(Action<string,bool> check){
         var wide=Dock.PlanTray(new(),400,52);check("wide tray order unchanged",wide.Items.Select(c=>c.Id).SequenceEqual(new[]{2,6,5,3,9})&&wide.More.Length==0&&wide.Width==267);
         var tight=Dock.PlanTray(new(),228,52);check("narrow native and suite overflow are distinct; direct keyboard and clock remain",tight.Items.Select(c=>c.Id).SequenceEqual(new[]{2,3,8,9})&&tight.More.Select(c=>c.Id).SequenceEqual(new[]{6,5}));
+        foreach(int limit in new[]{74,100,124,134,135,142,143,267,400}){
+            var (items,width,more)=Dock.PlanTray(new(),limit,52);
+            var overflow=items.SingleOrDefault(c=>c.Id==8);
+            var all=items.Where(c=>c.Id!=8).Concat(more).ToArray();
+            check($"tray {limit} DIP: every action reachable exactly once via direct or named enabled overflow",all.Select(c=>c.Id).Order().SequenceEqual(new[]{2,3,5,6,9})&&
+                (more.Length==0?overflow==null:overflow is { Enabled:true,Role:Role.Button }&&overflow.Name.Contains("Ещё"))&&
+                all.All(c=>c.Role==Role.Button&&c.Enabled));
+            check($"tray {limit} DIP: clock retains direct full cell when possible; otherwise calendar in overflow",limit>=135?
+                items.Last().Id==9&&items.Last().Bounds.W==91:items.Length==1&&overflow!=null&&more.Any(c=>c.Id==9));
+            check($"tray {limit} DIP: stable in-bounds focusable targets",width>=64&&width<=limit&&items.All(c=>c.Bounds.W>=32&&c.Bounds.H>=32&&c.Bounds.X>=0&&c.Bounds.X+c.Bounds.W<=width)&&
+                items.Zip(items.Skip(1)).All(pair=>pair.First.Bounds.X+pair.First.Bounds.W==pair.Second.Bounds.X)&&
+                Dock.PlanTray(new(),limit,52).Items.SequenceEqual(items));
+        }
+        var tiny=Dock.PlanTray(new(),73,52);check("below viable tray width remains empty",tiny.Items.Length==0&&tiny.More.Length==0&&tiny.Width==0);
+        var disabled=Dock.PlanTray(new(Tray:false),400,52);check("disabled tray remains empty",disabled.Items.Length==0&&disabled.More.Length==0&&disabled.Width==0);
+        var smallDpi=Dock.PlanTray(new(),Dock.TrayLimit(1024,1.75,24),52);
+        check("1024 px @175%, 24 DIP margin: overflow accessible",smallDpi.Items.Any(c=>c.Id==8)&&smallDpi.More.Select(c=>c.Id).Order().SequenceEqual(new[]{2,3,5,6,9}));
         foreach(var scale in new[]{1d,1.25,1.5,1.75}){
             int limit=((int)(1366/scale)-260)/2-18-14;var (list,width,more)=Dock.PlanTray(new(),limit,52);
             check($"1366px @ {scale:0.##}: direct calendar/clock and in-bounds actions",width<=limit&&list.Any(c=>c.Id==9)&&list.All(c=>c.Bounds.X>=0&&c.Bounds.X+c.Bounds.W<=width));
@@ -122,6 +165,27 @@ internal static class DockInteractionFixture{
 }
 
 sealed partial class Card{
+    internal static void ReviewFixtureLanguageFailure(Action<string,bool> check){
+        var routes=new List<int>();
+        using var card=new Card(null!,(id,_)=>routes.Add(id),static _=>{});
+        card.actions=true;card.Config=new(){Theme=Theme.Dark,Effects=Effects.Eco,Motion=0,Pins=[]};
+        card.tile=new(new(":language:","Раскладка","fixture"),[],false,
+            [new(0x0409,"English (United States)","US",false),new(0x0419,"Русский (Россия)","Русская",true)]);
+        card.Layout();var normal=card.Items;int initialHeight=card.Height;
+        check("successful chooser has no additional failure row",normal.All(i=>i.Id!=LanguageFallbackId));
+        card.languageIssue=KeyboardSwitchOutcome.Unconfirmed;card.Layout();
+        var action=card.Items.Single(i=>i.Id==LanguageFallbackId);
+        check("unconfirmed chooser preserves original rows and exposes named native fallback",
+            card.Items.Take(normal.Length).SequenceEqual(normal)&&action.Enabled&&action.Role==Role.Button&&
+            action.Name.Contains("Смена не подтверждена")&&action.Name.Contains("Win+Пробел")&&
+            action.Bounds.Y>normal[^1].Bounds.Y+normal[^1].Bounds.H&&action.Bounds.Y+action.Bounds.H<card.Height&&card.Height>initialHeight);
+        card.Activate(LanguageFallbackId);
+        check("explicit failure row routes native settings exactly once; fixture starts no settings",routes.SequenceEqual(new[]{LanguageFallbackId}));
+        card.languageIssue=KeyboardSwitchOutcome.Unavailable;card.Layout();
+        check("unavailable window has truthful distinct label",card.Items.Single(i=>i.Id==LanguageFallbackId).Name.Contains("Окно недоступно"));
+        card.languageIssue=null;card.Layout();
+        check("resetting chooser restores exact original dimensions and rows",card.Items.SequenceEqual(normal)&&card.Height==initialHeight);
+    }
     // Real production paging on three synthetic window handles. Never activate, close, or capture a window.
     internal static bool ReviewFixtureShelfPages(nint a,nint b,nint c){
         using var panel=new Card(null!,static (_,_)=>{},static _=>{});

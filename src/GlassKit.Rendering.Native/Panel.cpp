@@ -775,7 +775,8 @@ struct Panel
         }
         if (!busy && (m == WM_TIMER || m == WM_MOUSELEAVE || m == WM_CAPTURECHANGED || m == WM_KILLFOCUS ||
                       m == WM_SETFOCUS || m == WM_KEYDOWN || m == WM_KEYUP || m == WM_LBUTTONDOWN ||
-                      m == WM_LBUTTONUP || (kind && m==WM_RBUTTONUP) || m == WM_MOUSEMOVE || m == WM_MOUSEWHEEL ||
+                      m == WM_LBUTTONUP || (kind && m==WM_RBUTTONUP) || (kind==1&&(m==WM_MBUTTONDOWN||m==WM_MBUTTONUP)) ||
+                      m == WM_MOUSEMOVE || m == WM_MOUSEWHEEL ||
                       (test && m == WM_APP + 3) || m == WM_APP + 20))
         {
             auto action = call(m, a, b);

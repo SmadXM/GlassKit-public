@@ -114,6 +114,55 @@ internal static class StyleCheck
             Check(found==bundled&&WorkspaceLink.Locate(@"E:\Glass acceptance\Dock",p=>false)==null,"Invalid Workspace bundle lookup.");
             var show=WorkspaceLink.Command(bundled);Check(!show.UseShellExecute&&show.FileName==bundled&&show.ArgumentList.SequenceEqual(new[]{"--show"}),"Workspace command altered.");
             Console.WriteLine("PASS Workspace page is idle until clicked; Hub button, missing module and strictly local --show route.");
+            const string overviewDeps="""{"runtimeTarget":{"name":".NETCoreApp,Version=v10.0"},"libraries":{"GlassKit.Workspace/0.1.2":{"type":"project"}},"targets":{".NETCoreApp,Version=v10.0":{"GlassKit.Workspace/0.1.2":{"runtime":{"GlassKit.Workspace.dll":{}}}}}}""";
+            var overviewMeta=new System.Reflection.AssemblyName("GlassKit.Workspace, Version=0.1.2.0");
+            Check(OverviewLink.Metadata(overviewMeta,overviewDeps)&&
+                !OverviewLink.Metadata(new System.Reflection.AssemblyName("GlassKit.Workspace, Version=0.1.1.0"),overviewDeps)&&
+                !OverviewLink.Metadata(new System.Reflection.AssemblyName("GlassKit.Workspace, Version=0.2.0.0"),overviewDeps)&&
+                !OverviewLink.Metadata(new System.Reflection.AssemblyName("GlassKit.Other, Version=0.1.2.0"),overviewDeps)&&
+                !OverviewLink.Metadata(overviewMeta,overviewDeps.Replace("/0.1.2","/0.1.1",StringComparison.Ordinal))&&
+                !OverviewLink.Metadata(overviewMeta,overviewDeps.Replace("\"project\"","\"package\"",StringComparison.Ordinal))&&
+                !OverviewLink.Metadata(overviewMeta,overviewDeps.Replace("GlassKit.Workspace.dll","Unknown.dll",StringComparison.Ordinal))&&
+                !OverviewLink.Metadata(overviewMeta,overviewDeps.Replace("\"libraries\":{","\"libraries\":{\"GlassKit.Workspace/0.1.1\":{},",StringComparison.Ordinal))&&
+                !OverviewLink.Metadata(overviewMeta,overviewDeps.Replace("\"libraries\":{","\"libraries\":{},\"libraries\":{",StringComparison.Ordinal))&&
+                !OverviewLink.Metadata(overviewMeta,overviewDeps.Replace("\"runtimeTarget\":{","\"runtimeTarget\":{},\"runtimeTarget\":{",StringComparison.Ordinal))&&
+                !OverviewLink.Metadata(overviewMeta,overviewDeps.Replace("\"type\":\"project\"","\"type\":\"package\",\"type\":\"project\"",StringComparison.Ordinal))&&
+                !OverviewLink.Metadata(overviewMeta,overviewDeps.Replace("\"runtime\":{","\"runtime\":{},\"runtime\":{",StringComparison.Ordinal))&&
+                !OverviewLink.Metadata(overviewMeta,overviewDeps.Replace("\"GlassKit.Workspace.dll\":{}","\"GlassKit.Workspace.dll\":null,\"GlassKit.Workspace.dll\":{}",StringComparison.Ordinal))&&
+                !OverviewLink.Metadata(overviewMeta,overviewDeps.Replace("\"GlassKit.Workspace/0.1.2\":{","\"GlassKit.Workspace/0.1.2\":{},\"GlassKit.Workspace/0.1.2\":{",StringComparison.Ordinal))&&
+                !OverviewLink.Metadata(overviewMeta,"broken")&&!OverviewLink.Metadata(overviewMeta,new string('x',1024*1024+1)),
+                "Overview metadata accepted old, unrelated, incomplete, duplicate, malformed or oversized runtime.");
+            var overviewFiles=new HashSet<string>(StringComparer.OrdinalIgnoreCase){bundled,
+                Path.Combine(Path.GetDirectoryName(bundled)!,"GlassKit.Workspace.dll"),Path.Combine(Path.GetDirectoryName(bundled)!,"GlassKit.Workspace.deps.json"),
+                Path.Combine(Path.GetDirectoryName(bundled)!,"GlassKit.Workspace.runtimeconfig.json")};
+            int metadataReads=0;bool Capability(string path){metadataReads++;return path==bundled;}
+            Check(OverviewLink.Locate(@"E:\Glass acceptance\Hub",overviewFiles.Contains,Capability)==bundled&&metadataReads==1&&
+                OverviewLink.Locate(@"E:\Glass acceptance\Hub",overviewFiles.Contains,_=>false)==null,"Overview exact sibling/capability mismatch.");
+            foreach(var missing in overviewFiles){
+                Check(OverviewLink.Locate(@"E:\Glass acceptance\Hub",p=>p!=missing&&overviewFiles.Contains(p),Capability)==null&&metadataReads==1,"Incomplete Overview runtime reached metadata reader.");
+            }
+            int remoteProbes=0;
+            Check(OverviewLink.Locate(@"\\example.invalid\share\Hub",_=>{remoteProbes++;return true;},Capability)==null&&metadataReads==1&&remoteProbes==0,"Nonlocal Overview runtime allowed or probed.");
+            var overviewCommand=OverviewLink.OverviewCommand(bundled);
+            Check(!overviewCommand.UseShellExecute&&overviewCommand.FileName==bundled&&overviewCommand.WorkingDirectory==Path.GetDirectoryName(bundled)&&
+                overviewCommand.ArgumentList.SequenceEqual(new[]{"--overview"})&&show.ArgumentList.SequenceEqual(new[]{"--show"}),"Overview confused with Workspace route.");
+            int overviewClicks=0;bool overviewReady=false;
+            bool LaunchOverview(){overviewClicks++;return true;}
+            var missingOverview=window.WorkspacePage(()=>true,()=>overviewReady,LaunchOverview);
+            window.Content=missingOverview;window.UpdateLayout();
+            var disabledOverview=Buttons(missingOverview).Single(x=>AutomationProperties.GetName(x)=="Открыть Glass Overview");
+            Check(!disabledOverview.IsEnabled&&overviewClicks==0,"Missing Overview was enabled or launched on page load.");
+            disabledOverview.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));Check(overviewClicks==0,"Even a routed click bypassed missing capability.");
+            overviewReady=true;var availableOverview=window.WorkspacePage(()=>true,()=>overviewReady,LaunchOverview);
+            window.Content=availableOverview;window.UpdateLayout();
+            var overviewButton=Buttons(availableOverview).Single(x=>AutomationProperties.GetName(x)=="Открыть Glass Overview");
+            Check(overviewButton.IsEnabled&&overviewClicks==0&&Buttons(availableOverview).Count(x=>AutomationProperties.GetName(x)=="Открыть Glass Workspace")==1,"Available Overview not separate/idle.");
+            overviewButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));overviewButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(overviewClicks==1,"Overview explicit click missing or double click duplicated launch.");
+            overviewReady=false;overviewButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(overviewClicks==1&&!overviewButton.IsEnabled,"Overview capability loss after page load was ignored.");
+            Console.WriteLine("PASS Overview exact paired runtime metadata, local --overview argument, old v1 unchanged, explicit independent Hub click with missing/revoked capability and debounce.");
+            FeatureModuleCheck.Run(window);
             int cornerWrites=0;CornerPlan? savedCorners=null;
             var cornerCard=window.CornersCard(new CornerPlan(),plan=>{savedCorners=plan;cornerWrites++;});
             cornerCard.Width=590;cornerCard.HorizontalAlignment=HorizontalAlignment.Left;cornerCard.VerticalAlignment=VerticalAlignment.Top;

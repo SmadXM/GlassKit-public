@@ -1,5 +1,6 @@
 namespace GlassKit.Dock;
 
+internal enum GroupClickAction { None, Activate, OpenChooser, DismissChooser }
 sealed partial class Dock : Surface
 {
     readonly EventProc events;
@@ -15,12 +16,16 @@ sealed partial class Dock : Surface
     bool hiding;
     long approachUntil,shellUntil;
     float lastY;
-    int pitch=>Config.Icon+15;
-    const int FirstTile=88;
+    DockLayout dockLayout=new(0,0,true);
+    int layoutIcon=>dockLayout.Icon>0?dockLayout.Icon:Config.Icon;
+    bool Utilities=>dockLayout.Utilities;
+    int UtilityOffset=>Utilities?1:0;
+    int pitch=>layoutIcon+15;
+    int FirstTile=>Utilities?88:10;
     Tile[] ordered=[];
     int split;
     protected override int Height=>Config.Size;
-    protected override int Width=>Math.Max(78,FirstTile+18+pitch*slots.Length+(split>0?14:0)+(total>capacity?60:0));
+    protected override int Width=>Math.Max(Utilities?78:64,FirstTile+18+pitch*slots.Length+(split>0?14:0)+(total>capacity?60:0));
     protected override int SurfaceKind=>1;
     protected override int RenderingOptions=>base.RenderingOptions|(Math.Min(GlassKit.Design.Tokens.DockRadius,Height/2-3)<<8);
     int StartX(int i)=>FirstTile+i*pitch+(split>0&&i>=split?14:0);
@@ -35,6 +40,7 @@ sealed partial class Dock : Surface
     TaskForegroundTrail focusTrail;
     TaskActivationEvidence nativeActivation;
     DockTilePress? mousePress,releasedMouse;
+    readonly MiddleTaskGesture middleTask=new();
     sealed record PendingTaskClick(string Key,WindowInfo Window,TaskForegroundStamp Before,nint Interruption,long Deadline);
     PendingTaskClick? pendingTaskClick;
     readonly DispatcherTimer taskReturnTimer=new(){Interval=TimeSpan.FromMilliseconds(16)};
@@ -56,22 +62,29 @@ sealed partial class Dock : Surface
         HandleTaskbar(r);
         if(r.Command=="settings")Preferences();
         if(r.Command=="appearance")Reload();
-        if(r.Command=="integration"&&r.Link is {} l)
+        if(r.Command=="integration"&&r.Link is {} l){
+            if(r.Baseline is {} baseline){
+                try{l=SettingsTransaction.Merge(new LinkOptions(local.Audio,local.Wheel,local.Indicators),baseline with{Bar=null,Connected=false},l with{Bar=null,Connected=false});}
+                catch(IOException){goto Reply;}
+            }
             Apply(local with{Audio=l.Audio,Wheel=l.Wheel,Indicators=l.Indicators});
+        }
+        Reply:
         return (new LinkOptions(Config.Audio,Config.Wheel,Config.Indicators,audio!=null,Plan),Config.Theme,Config.Effects);
-    },()=>PostQuitMessage(0));
+    },()=>PostQuitMessage(0),()=>EffectiveShellMode);
     public Dock(){
         Config=Effective();
         client=new AudioClient(s=>Ui.BeginInvoke(()=>{
             if(disposed)return;
             if((audio==null)!=(s==null))settings.Connection(s!=null);
+            var previousAudio=audio;
             bool lost=audio?.Master!=null&&s?.Master==null;
             audio=s;MonitorSound();
             if(lost&&open==":master:")DismissCard();
             if(status.Sound!=audio?.Master)UpdateTray();
-            if(Visible&&!hiding&&Config.Indicators)Redraw();
+            if(AudioBadgeInvalidation.ShouldRedraw(Visible,hiding,Config.Indicators,Config.Audio,slots,previousAudio,s))Redraw();
             card?.Audio(s);
-        }));
+        }),report:settings.Delivery);
         events=OnEvent;
         rescan.Interval=TimeSpan.FromMilliseconds(110);
         rescan.Tick+=(_,_)=>{rescan.Stop();Refresh();};
@@ -80,6 +93,7 @@ sealed partial class Dock : Surface
         leave.Tick+=(_,_)=>CheckLeave();
         floatingLeave.Tick+=(_,_)=>CheckFloating();
         taskReturnTimer.Tick+=(_,_)=>ResolvePendingTaskClick();
+        macRetryTimer.Tick+=(_,_)=>RetryMacBar();
     }
     public void Start(){
         lastTarget=GetForegroundWindow();RememberTaskFocus(lastTarget);
@@ -116,7 +130,7 @@ sealed partial class Dock : Surface
             }
             if(open!=null&&h!=Handle&&h!=card?.InputHandle)DismissCard();
         }
-        if(evt==0x8002&&Overflow.IsPopup(h)){observedOverflow=h;UpdateTray();}
+        if(evt==0x8002&&Overflow.IsPopup(h)){observedOverflow=h;Overflow.NoteShow();if(full||hiding)Overflow.Close();else UpdateTray();}
         else if(h==observedOverflow&&evt is 0x8001 or 0x8003){observedOverflow=0;Overflow.NoteHide();UpdateTray();}
         else if(h==observedOverflow&&evt==0x800b){UpdateTray();return;} // Only an already identified shell popup moved.
         if(evt==0x8002&&open!=null&&(h==CenterLink.FindWindowW("GlassKit023","Glass Audio")||h==CenterLink.FindWindowW(null,"Glass Control Center")))DismissCard();
@@ -132,11 +146,20 @@ sealed partial class Dock : Surface
         if(screens.Length==0)return;
         var previous=monitor;
         monitor=screens[0];
+        if(previous!=monitor)middleTask.Cancel();
         full=Fullscreen(monitor);
         ConfigureCenterPinHotkey();
         if(open!=null&&ShellSurface(GetForegroundWindow()))DismissCard();
         if(full){Hide();return;}
         bool macChanged=UpdateMacBar();SyncCorners();
+        if(macChanged)middleTask.Cancel();
+        // If a top host disappears/reappears during a held pointer gesture,
+        // discard its old hit geometry before the new policy can act on it.
+        if(!EffectiveShellMode.AllowsTileInput(Utilities)){
+            middleTask.Cancel();
+            CancelPendingTaskClick();mousePress=releasedMouse=null;nativeActivation=default;
+            drag=insert=-1;ClearInteraction();DismissCard();dwell.Stop();
+        }
         if(Pressed>=0||drag>=0){rescan.Start();return;}
         var available=ArrangeEdges();
         var list=Enumerate(Config);
@@ -152,27 +175,36 @@ sealed partial class Dock : Surface
         for(int j=0;j<stable.Length;j++)ranks[stable[j].App.Key]=j;
         var oldTotal=total;
         total=stable.Length;
-        capacity=Math.Clamp(((int)Math.Min(2048,available)-200)/pitch,1,29);
+        var nextLayout=DockLayout.Plan(available,Config.Icon,total,MacActive);
+        bool geometryChanged=nextLayout!=dockLayout;
+        if(geometryChanged){page=0;ResetWave();}
+        capacity=nextLayout.Capacity;
         page=Math.Clamp(page,0,Math.Max(0,(total-1)/capacity));
         var next=stable.Skip(page*capacity).Take(capacity).ToArray();
-        bool changed=!slots.Select(t=>(t.App.Key,t.Pinned)).SequenceEqual(next.Select(t=>(t.App.Key,t.Pinned)));
+        bool changed=geometryChanged||!slots.Select(t=>(t.App.Key,t.Pinned)).SequenceEqual(next.Select(t=>(t.App.Key,t.Pinned)));
         var current=GetForegroundWindow();
         bool same=previous==monitor&&oldTotal==total&&!hiding&&!changed&&current==foreground&&(Visible||Floating)&&slots.Zip(next).All(p=>
             p.First.Pinned==p.Second.Pinned&&p.First.Windows.SequenceEqual(p.Second.Windows));
         foreground=current;
         if(changed||previous!=monitor){CancelPendingTaskClick();mousePress=releasedMouse=null;nativeActivation=default;DismissCard();hot=-1;ClearInteraction();dwell.Stop();}
-        if(changed)CaptureLayout();
+        if(changed)middleTask.Cancel();
+        if(changed&&!geometryChanged)CaptureLayout();
+        dockLayout=nextLayout;
         slots=next;TrimIcons(slots);
         split=Array.FindIndex(slots,t=>!t.Pinned);
-        var items=new List<Control>{new(0,Role.Button,"Пуск",UtilityHitbox(0,Height))};
+        var previousItems=Items;int previousFocus=Focus;
+        var items=new List<Control>();
+        if(Utilities)items.Add(new(0,Role.Button,"Пуск",UtilityHitbox(0,Height)));
         for(int i=0;i<slots.Length;i++)
-            items.Add(new(i+1,Role.Button,slots[i].App.Name,new(StartX(i),4,pitch,Height-8)));
-        items.Add(new(89,Role.Button,"Поиск",UtilityHitbox(89,Height)));
+            items.Add(new Control(i+1,Role.Button,slots[i].App.Name,new(StartX(i),4,pitch,Height-8)){AutomationKey=slots[i].App.Key});
+        if(Utilities)items.Add(new(89,Role.Button,"Поиск",UtilityHitbox(89,Height)));
         if(total>capacity){
             items.Add(new(90,Role.Button,"Назад",new(Width-68,8,30,Height-16),page>0));
             items.Add(new(91,Role.Button,"Далее",new(Width-38,8,30,Height-16),(page+1)*capacity<total));
         }
         Items=items.ToArray();
+        Focus=FocusAfterRefresh(previousItems,Items,previousFocus);
+        NotifyControlsChanged(previousItems,previousFocus);
         LayoutWave(changed);
         var area=monitor.Area;
         int bottom=monitor.Full.B-(int)Math.Round(Config.Offset*monitor.Scale);
@@ -195,9 +227,10 @@ sealed partial class Dock : Surface
         if(changed&&layout<1)Transition();
     }
     void Hide(){
+        middleTask.Cancel();
         if(full){SetCenterPinHotkey(0);StopMacBar();StopCorners();} // Do not reserve the chord or show overlays over a fullscreen app.
         CancelPendingTaskClick();mousePress=releasedMouse=null;nativeActivation=default;ResetFloating();
-        if(!hiding)CenterLink.Signal(CenterLink.Dismiss);
+        if(!hiding){Overflow.Close();CenterLink.Signal(CenterLink.Dismiss);}
         DismissCard();dwell.Stop();leave.Stop();ResetWave();
         drag=insert=-1;tileWheel.Reset();ClearInteraction();
         HideEdges();
@@ -208,6 +241,20 @@ sealed partial class Dock : Surface
     internal static bool GroupClickDismiss(bool sameApp,bool explicitlyOpened)=>sameApp&&explicitlyOpened;
     internal static bool KeepCardForKeyboard(nint foreground,nint dock,nint card,bool dockHasKeyboardFocus)=>
         foreground!=0&&(foreground==card||dockHasKeyboardFocus&&foreground==dock);
+    // A keyboard selection refers to the same visible application, not the
+    // slot now occupied by a different app after paging or a drag reorder.
+    internal static int FocusAfterRefresh(Control[] previous,Control[] next,int previousFocus){
+        if(previousFocus<0||Array.Find(previous,c=>c.Id==previousFocus) is not { Enabled:true } before)return -1;
+        Control? match=null;
+        foreach(var c in next){
+            bool same=before.AutomationKey is {} key?string.Equals(key,c.AutomationKey,StringComparison.OrdinalIgnoreCase):
+                c.AutomationKey==null&&c.Id==before.Id;
+            if(!same)continue;
+            if(!c.Enabled||match!=null)return -1;
+            match=c;
+        }
+        return match?.Id??-1;
+    }
     internal static int AdjacentApp(int focusedId,int direction,int count)=>
         count<=0?-1:focusedId<1||focusedId>count?(direction<0?count:1):Math.Clamp(focusedId+Math.Sign(direction),1,count);
     internal static bool IsContextKey(int key,bool shift)=>key==0x5d||key==0x79&&shift;
@@ -274,7 +321,12 @@ sealed partial class Dock : Surface
         Redraw();card!.Open(tile,actions,new(center,y),Config,audio,++generation,keyboardFrom);
     }
     void Command(int id,Tile tile){
-        if(tile.Layouts!=null){ChooseLanguage(tile.Layouts[id-100]);return;}
+        if(tile.Layouts is {} layouts){
+            if(open!=":language:")return;
+            if(id==Card.LanguageFallbackId){DismissCard();ShellKeys.Settings("regionlanguage");}
+            else if(id>=100&&id-100<layouts.Length)ChooseLanguage(layouts[id-100]);
+            return;
+        }
         if(tile.TrayActions!=null){
             if(tile.TrayActions.Any(item=>item.Id==id))SystemAction(id,trayMoreX);
             return;
@@ -299,26 +351,24 @@ sealed partial class Dock : Surface
         else if(id==12)Preferences();
         else if(id==13)foreach(var window in tile.Windows)Close(window);
     }
-    void Apply(Options options){
-        try{options.Save();}
-        catch(Exception e) when(e is IOException or UnauthorizedAccessException){ConfigureCenterPinHotkey();return;}
+    bool Apply(Options options,Options? original=null){
+        try{options=options.Save(original??local);}
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException){ConfigureCenterPinHotkey();return false;}
         if(options.Bar.ReserveSpace!=local.Bar.ReserveSpace||
             options.Bar.ReserveSpace&&(options.Size!=local.Size||options.Offset!=local.Offset))Recovery.Resize();
         bool modeChanged=options.Bar.MacMode!=local.Bar.MacMode;
-        local=options;if(modeChanged){ResetFloating();macRetry=0;}
-        Reload();
+        local=options;if(modeChanged){ResetFloating();StopMacRetry();}
+        Reload();return true;
     }
     void Reload(){
+        middleTask.Cancel();
         ConfigureCenterPinHotkey();
         foreground=-1;Config=Effective();ResetWeather();SettingsChanged();ResetWave();leave.Stop();DismissCard();
         Hot(-1);Redraw(4);Refresh();
     }
     void Preferences(){
         DismissCard();dwell.Stop();
-        settings.Show(local,audio!=null,o=>Ui.BeginInvoke(()=>Apply(o with{Bar=o.Bar with{
-            ReserveSpace=local.Bar.ReserveSpace,AutoHideFloating=local.Bar.AutoHideFloating,
-            ShowFloatingHandles=local.Bar.ShowFloatingHandles,CenterPinHotkey=local.Bar.CenterPinHotkey,
-            MacMode=local.Bar.MacMode,KeepCenterVisible=local.Bar.KeepCenterVisible,MacKeyboardShortcuts=local.Bar.MacKeyboardShortcuts,Corners=local.Bar.Corners}})),()=>Ui.BeginInvoke(()=>PostQuitMessage(0)));
+        settings.Show(local,audio!=null,async (original,edited)=>await Ui.InvokeAsync(()=>Apply(edited,original)),()=>Ui.BeginInvoke(()=>PostQuitMessage(0)));
     }
     internal static bool RepeatModifier(int mouseFlags)=>(mouseFlags&0x0c)==0x04; // MK_SHIFT only, never elevation
     internal static bool CycleModifier(int mouseFlags)=>(mouseFlags&0x0c)==0x08; // MK_CONTROL
@@ -328,6 +378,21 @@ sealed partial class Dock : Surface
         if(list.Length<2)return null;
         int index=Array.FindIndex(list,w=>w.Handle==current);
         return list[(index+1)%list.Length];
+    }
+    internal static (GroupClickAction Action,WindowInfo? Target) PlanGroupClick(ShellModeStatus mode,WindowInfo[] windows,nint before,bool cycle,bool sameApp,bool explicitlyOpened){
+        if(mode.Mode==ShellPresentation.FullscreenSuppressed)return(GroupClickAction.None,null);
+        if(cycle)return NextGroupWindow(windows,before) is {} next?(GroupClickAction.Activate,next):(GroupClickAction.None,null);
+        if(mode.EffectiveMac){
+            // Live presence has been refreshed from verified HWND ownership;
+            // prefer the actual current app window, then a proven press owner,
+            // then the first visible front candidate, finally restore one.
+            var valid=windows.Where(w=>w.Presence!=WindowPresence.Unavailable);
+            var target=valid.FirstOrDefault(w=>w.Presence==WindowPresence.Active)??
+                valid.FirstOrDefault(w=>w.Handle==before&&w.Presence==WindowPresence.Open)??
+                valid.FirstOrDefault(w=>w.Presence==WindowPresence.Open)??valid.FirstOrDefault();
+            return target!=null?(GroupClickAction.Activate,target):(GroupClickAction.None,null);
+        }
+        return(GroupClickDismiss(sameApp,explicitlyOpened)?GroupClickAction.DismissChooser:GroupClickAction.OpenChooser,null);
     }
     void RepeatLaunch(Tile tile){
         int i=Array.FindIndex(slots,t=>t.App.Key.Equals(tile.App.Key,StringComparison.OrdinalIgnoreCase)&&
@@ -346,6 +411,8 @@ sealed partial class Dock : Surface
         var gesture=releasedMouse;releasedMouse=null;
         if(gesture!=null)LayoutWave(false); // native mouse-up hit test has completed
         bool repeat=repeatActivation,cycle=cycleActivation;repeatActivation=cycleActivation=false;
+        var mode=EffectiveShellMode;
+        if(!mode.AllowsTileInput(Utilities)){CancelPendingTaskClick();Refresh();return;}
         CenterLink.Signal(CenterLink.Dismiss);
         if(id is 0 or 89){
             DismissCard();dwell.Stop();CenterLink.CloseAudio();
@@ -369,18 +436,26 @@ sealed partial class Dock : Surface
             slots[i]=t=latest;
         }
         if(t.Windows.Length>1){
-            if(cycle){
-                if(NextGroupWindow(t.Windows.Where(Valid),activeAtPress) is {} next){DismissCard();Switch(next);}
-                else Refresh();
-            }else if(GroupClickDismiss(open==t.App.Key&&!context,explicitlyOpened))DismissCard();
-            else Open(i,false,keyboardFrom:Focus==id&&GetForegroundWindow()==Handle?Handle:0);
+            var group=t.Windows;
+            if(cycle)group=group.Where(Valid).ToArray();
+            else if(mode.EffectiveMac){
+                var current=NormalizeAppWindow(GetForegroundWindow());
+                group=group.Select(w=>RefreshWindow(w,current)).ToArray();
+            }
+            var plan=PlanGroupClick(mode,group,activeAtPress,cycle,open==t.App.Key&&!context,explicitlyOpened);
+            switch(plan.Action){
+                case GroupClickAction.Activate when plan.Target is {} target:DismissCard();Switch(target);break;
+                case GroupClickAction.DismissChooser:DismissCard();break;
+                case GroupClickAction.OpenChooser:Open(i,false,keyboardFrom:Focus==id&&GetForegroundWindow()==Handle?Handle:0);break;
+                default:if(mode.EffectiveMac)DismissCard();Refresh();break;
+            }
             return;
         }
         DismissCard();
-        if(t.Windows.Length==1){FinishTaskClick(t.App.Key,t.Windows[0],gesture);return;}
+        if(t.Windows.Length==1){FinishTaskClick(t.App.Key,t.Windows[0],gesture,mode);return;}
         long now=Environment.TickCount64;
         if(launching.GetValueOrDefault(t.App.Key)>now)return;
-        if(RunningWithoutWindow(t.App)){Open(i,true);return;}
+        if(mode.EffectiveMac&&RunningWithoutWindow(t.App)){Open(i,true);return;}
         launching[t.App.Key]=now+2000;
         if(Motion){launch=i;launchTime=now;Transition();}
         Launch(t.App);
@@ -390,7 +465,7 @@ sealed partial class Dock : Surface
         if(PreviewBlocked()||!Visible||hiding||context||Pressed>=0||hot<0||hot>=slots.Length||
            !GetCursorPos(out var p)||!GetWindowRect(Handle,out var r)||WindowFromPoint(p)!=Handle)return;
         float x=(p.X-r.L-PaddingPixels)/DpiScale,y=(p.Y-r.T-PaddingPixels)/DpiScale;
-        if(!Items[hot+1].Bounds.Contains(x,y))return;
+        if(!Items[hot+UtilityOffset].Bounds.Contains(x,y))return;
         long remaining=approachUntil-Environment.TickCount64;
         if(open!=null&&remaining>0){
             dwell.Interval=TimeSpan.FromMilliseconds(remaining);dwell.Start();return;
@@ -411,7 +486,7 @@ sealed partial class Dock : Surface
         if(active!=0&&!owned)lastTaskFocus=TaskForegroundStamp.Capture(active);
     }
     int AppAt(float x,float y){
-        for(int j=0;j<slots.Length;j++)if(Items[j+1].Bounds.Contains(x,y))return j;
+        for(int j=0;j<slots.Length;j++)if(Items[j+UtilityOffset].Bounds.Contains(x,y))return j;
         return -1;
     }
     string? ActivationKey(){
@@ -422,7 +497,8 @@ sealed partial class Dock : Surface
     void CancelPendingTaskClick(){taskReturnTimer.Stop();pendingTaskClick=null;}
     void ResolvePendingTaskClick(){
         if(pendingTaskClick is not {} p){taskReturnTimer.Stop();return;}
-        if(disposed||hiding||full||GetAsyncKeyState(1)<0||
+        var mode=EffectiveShellMode;
+        if(disposed||hiding||!mode.AllowsTileInput(Utilities)||mode.EffectiveMac||GetAsyncKeyState(1)<0||
             !slots.Any(t=>t.App.Key.Equals(p.Key,StringComparison.OrdinalIgnoreCase)&&t.Windows.Length==1&&t.Windows[0].Identity==p.Window.Identity)){
             CancelPendingTaskClick();return;
         }
@@ -430,16 +506,17 @@ sealed partial class Dock : Surface
         var result=TaskClickReturn.Decide(p.Window,p.Before,p.Interruption,foreground,OwnsTaskChrome(foreground),Environment.TickCount64>=p.Deadline);
         if(result==TaskReturnDecision.Wait)return;
         CancelPendingTaskClick();
-        if(result==TaskReturnDecision.Minimize)Switch(p.Window,p.Before.Window);
+        if(result==TaskReturnDecision.Minimize)MinimizeTask(p.Window,p.Before);
         else if(result==TaskReturnDecision.Activate)Switch(p.Window);
     }
-    void FinishTaskClick(string key,WindowInfo target,DockTilePress? gesture){
-        if(gesture is not {} click){Switch(target,activeAtPress);return;}
+    void FinishTaskClick(string key,WindowInfo target,DockTilePress? gesture,ShellModeStatus mode){
+        if(gesture is not {} click){Switch(target,mode.EffectiveMac?null:activeAtPress);return;}
         // An unknown foreign foreground is NOT ours. The causal check returns
-        // a real minimize only after verifying the exact pre-press task returned.
-        var decision=TaskClickReturn.Initial(target,click,GetForegroundWindow(),OwnsTaskChrome,Environment.TickCount64);
+        // a minimize for the exact captured target, without activating an unrelated window.
+        var decision=TaskClickReturn.Initial(target,click,GetForegroundWindow(),OwnsTaskChrome,Environment.TickCount64,!mode.EffectiveMac);
         switch(decision.Decision){
-            case TaskReturnDecision.Minimize:Switch(target,decision.Before.Window);break;
+            case TaskReturnDecision.Minimize:MinimizeTask(target,decision.Before);break;
+            case TaskReturnDecision.MinimizeWithoutActivation:MinimizeTask(target,decision.Before,true);break;
             case TaskReturnDecision.Activate:Switch(target);break;
             case TaskReturnDecision.Wait:
                 pendingTaskClick=new(key,target,decision.Before,decision.Interruption,click.ReleasedAt+TaskClickReturn.WaitMs);
@@ -447,6 +524,20 @@ sealed partial class Dock : Surface
         }
     }
     protected override int? Pointer(uint m,int data,float x,float y){
+        if(m is 0x2a3 or 0x215 or 8 or 0x201 or 0x205 or 0x100 or 0x8014 or 0x8066)middleTask.Cancel();
+        if(m==0x200)middleTask.Move(x,y,data);
+        if(m is 0x207 or 0x208){
+            var mode=EffectiveShellMode;
+            bool allowed=!disposed&&Visible&&!hiding&&!full&&mode.AllowsTileInput(Utilities)&&
+                !mode.EffectiveMac&&mousePress==null&&Pressed<0&&drag<0&&!Fullscreen(monitor);
+            int index=allowed?AppAt(x,y):-1;
+            var app=index>=0?slots[index].App:null;
+            if(m==0x207){
+                if(allowed){CancelPendingTaskClick();dwell.Stop();}
+                middleTask.Begin(allowed,app,index+1,index>=0?Items[index+UtilityOffset].Bounds:default,data,Environment.TickCount64);
+            }else if(middleTask.Release(allowed,app,index+1,x,y,data,Environment.TickCount64))RepeatLaunch(slots[index]);
+            return 0;
+        }
         // Observe the real foreground before any activation/capture on a mouse press.
         if(m==0x21){
             long now=Environment.TickCount64;
@@ -473,7 +564,8 @@ sealed partial class Dock : Surface
                 if(i>=0){
                     var tile=slots[i];
                     var pre=tile.Windows.Length==1?nativeActivation.Match(tile.App.Key,tile.Windows[0],now):default;
-                    mousePress=new(tile.App.Key,i+1,Items[i+1].Bounds,now,TaskForegroundStamp.Capture(activeAtPress),pre,active);
+                    bool preExact=tile.Windows.Length==1&&nativeActivation.IsCurrent(tile.App.Key,tile.Windows[0],now);
+                    mousePress=new(tile.App.Key,i+1,Items[i+UtilityOffset].Bounds,now,TaskForegroundStamp.Capture(activeAtPress),pre,active,PreactivationExact:preExact);
                 }else mousePress=null;
                 nativeActivation=default;
             }
@@ -491,14 +583,14 @@ sealed partial class Dock : Surface
             if(Pressed>0&&Pressed<=slots.Length&&(drag>=0||Math.Abs(x-startX)>6)){
                 AimUtilities(-1);MoveDrag(x,y);return 1;
             }
-            AimUtilities(UtilityAt(x,y,Height));
+            AimUtilities(Utilities?UtilityAt(x,y,Height):-1);
             if(open!=null&&y<Height*.46f&&y<lastY)approachUntil=Environment.TickCount64+420;
             Aim(i>=0?x:float.NaN);lastY=y;Hot(i);
         }
         if(m==0x201){
             if(context)DismissCard();
             cancelDrag=false;startX=x;dwell.Stop();
-            if(i<0&&x>82&&x<Width-70)return 0;
+            if(i<0&&x>FirstTile-6&&x<Width-70)return 0;
         }
         if(m==0x202){
             var held=mousePress;mousePress=null;
@@ -520,7 +612,7 @@ sealed partial class Dock : Surface
             CancelPendingTaskClick();
             dwell.Stop();
             if(context&&open==(i>=0?slots[i].App.Key:":shell:"))DismissCard();
-            else if(i>=0)Open(i,true);else if(x<=82)ShellMenu();else Preferences();
+            else if(i>=0)Open(i,true);else if(Utilities&&x<=82)ShellMenu();else Preferences();
             return 1;
         }
         if(m==0x20a){
@@ -536,9 +628,9 @@ sealed partial class Dock : Surface
     protected override void Paint(ref Canvas c){
         float cy=Height/2f;
         // Paint follows the finite wave, but Start and Search keep fixed hitboxes.
-        PaintUtilities(ref c,Height,toolsHover.Start,toolsHover.Search,Config.Bar.Magnify&&Motion?MagnifyPeak(Config.Bar.Intensity):0,
+        if(Utilities)PaintUtilities(ref c,Height,toolsHover.Start,toolsHover.Search,Config.Bar.Magnify&&Motion?MagnifyPeak(Config.Bar.Intensity):0,
             Ink,Accent,Inset,Focus,Pressed,System.Windows.SystemParameters.HighContrast,DpiScale);
-        if(slots.Length!=0)c.Add(Shape.Fill,new(85,cy-11,1,22),.5f,Sub,.33f);
+        if(Utilities&&slots.Length!=0)c.Add(Shape.Fill,new(85,cy-11,1,22),.5f,Sub,.33f);
         int boundary=drag>=0?previewSplit:split;
         if(boundary>0&&boundary<slots.Length){
             float sep=FirstTile+boundary*pitch+7;
@@ -576,7 +668,7 @@ sealed partial class Dock : Surface
             }
         }
         if(drag>=0){
-            float x=SlotCenter(insert,previewSplit),size=Config.Icon;
+            float x=SlotCenter(insert,previewSplit),size=layoutIcon;
             c.Add(Shape.Fill,new(x-pitch/2+2,5,pitch-4,Height-10),11,Accent,.17f);
             c.Add(Shape.Fill,new(x-7,Height-7,14,3),1.5f,Accent,.95f);
             DrawIcon(ref c,slots[drag],new(dragX-size/2,dragY-size/2,size,size));
@@ -613,6 +705,8 @@ sealed partial class Dock : Surface
         if(group)Dot(ref c,center+w/2+4.5f,height-5.25f,1.5f,front?accent:ink);
     }
     public override void Dispose(){
+        middleTask.Cancel();
+        Overflow.Close();
         CenterLink.Signal(CenterLink.Dismiss);
         CancelPendingTaskClick();disposed=true;DisposeCorners();ResetFloating();StopMacBar();ReleaseLauncher();EndReplacement();StopStatus();
         SystemEvents.DisplaySettingsChanged-=DisplayChanged;

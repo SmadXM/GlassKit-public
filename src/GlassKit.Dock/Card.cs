@@ -27,6 +27,8 @@ sealed partial class Card(AudioClient client,Action<int,Tile> command,Action<int
     int SliderWidth=>Width-126;
     protected override int Height=>bottom;
     KeyboardChoice[]? Languages=>tile.Layouts;
+    KeyboardSwitchOutcome? languageIssue;
+    internal const int LanguageFallbackId=99;
     bool Master=>tile.App.Key==":master:";
     bool Shell=>tile.App.Key==":shell:";
     AudioLevel? Level=>Master?state?.Master:null; // The separate sound surface owns mixer controls.
@@ -36,7 +38,7 @@ sealed partial class Card(AudioClient client,Action<int,Tile> command,Action<int
     public void Open(Tile t,bool context,Point anchor,Options options,AudioState? audio,int token,nint keyboardFrom=0)=>Ui.BeginInvoke(()=>{
         generation=token;
         bool same=showing&&tile.App.Key==t.App.Key&&actions==context;
-        if(!same){interacting=false;offset=deviceOffset=0;devices=false;Focus=-1;ResetWheel();ClearInteraction();}
+        if(!same){interacting=false;offset=deviceOffset=0;devices=false;languageIssue=null;Focus=-1;ResetWheel();ClearInteraction();}
         var foreground=GetForegroundWindow();
         // Observe HWND state on the Card STA once, before painting.
         t=t with{Windows=t.Windows.Select(w=>RefreshWindow(w,foreground)).ToArray()};
@@ -97,6 +99,12 @@ sealed partial class Card(AudioClient client,Action<int,Tile> command,Action<int
         Layout();
         if(Height!=previous)Present();else Redraw();
     });
+    internal void ReportLanguageFailure(int token,KeyboardSwitchOutcome failure)=>Ui.BeginInvoke(()=>{
+        if(!showing||generation!=token||Languages==null||failure==languageIssue)return;
+        var previous=Items;int oldFocus=Focus;
+        languageIssue=failure;Layout();NotifyControlsChanged(previous,oldFocus);Present();
+    });
+    static string LanguageFailureText(KeyboardSwitchOutcome? failure)=>failure==KeyboardSwitchOutcome.Unavailable?"Окно недоступно":"Смена не подтверждена";
     void Present(){
         ReleasePreviews();
         Show(pin.X,pin.Y);
@@ -104,7 +112,7 @@ sealed partial class Card(AudioClient client,Action<int,Tile> command,Action<int
     protected override int? Pointer(uint message,int data,float x,float y){
         if(message==0x806c){
             // Native host has finished positioning the visible HWND at its final DPI.
-            if(showing&&Visible){live=Handle;Register();}
+            if(showing&&Visible){live=Handle;Register();fixturePlacementObserved?.Invoke();}
             return 0;
         }
         if(message==0x201)interacting=Items.Any(c=>c.Enabled&&c.Bounds.Contains(x,y));
@@ -148,7 +156,12 @@ sealed partial class Card(AudioClient client,Action<int,Tile> command,Action<int
             int count=Math.Min(6,layouts.Length-offset);
             for(int row=0;row<count;row++)
                 list.Add(new(100+offset+row,Role.Option,layouts[offset+row].Title,LanguageRow(Width,row)));
-            Items=list.ToArray();bottom=LanguageHeight(Width,count);return;
+            bottom=LanguageHeight(Width,count);
+            if(languageIssue!=null){
+                list.Add(new(LanguageFallbackId,Role.Button,LanguageFailureText(languageIssue)+" · Настройки языка Windows · Esc, затем Win+Пробел",new(Pad,bottom-4,ContentWidth,62)));
+                bottom+=72;
+            }
+            Items=list.ToArray();return;
         }
         if(devices&&Level?.Preferred==null)devices=false;
         if(devices){
@@ -238,6 +251,8 @@ sealed partial class Card(AudioClient client,Action<int,Tile> command,Action<int
                 [new(0x0409,"English (United States)","US",false),new(0x0419,"Русский (Россия)","Русская",true)]);
             card.Layout();
             foreach(int dpi in new[]{96,144})card.WriteReviewPng(Path.Combine(folder,$"Native-Dock-Languages-Liquid-{theme}-Glass-{dpi}.png"),dpi);
+            card.languageIssue=KeyboardSwitchOutcome.Unconfirmed;card.Layout();
+            foreach(int dpi in new[]{96,144})card.WriteReviewPng(Path.Combine(folder,$"Native-Dock-Language-Unconfirmed-{theme}-{dpi}.png"),dpi);
         }
     }
     static string WindowStatus(WindowPresence presence)=>presence switch{
@@ -307,6 +322,14 @@ sealed partial class Card(AudioClient client,Action<int,Tile> command,Action<int
             c.Add(Shape.Fill,new(Pad,LanguageDivider,ContentWidth,1),.5f,Sub,.24f);
             foreach(var item in Items){
                 var b=item.Bounds;
+                if(item.Id==LanguageFallbackId){
+                    if(Hover==item.Id)c.Add(Shape.Fill,b,8,Accent,.12f);
+                    if(Focus==item.Id)c.Add(Shape.Outline,b,8,Accent,.85f);
+                    c.Label(LanguageFailureText(languageIssue),new(b.X+10,b.Y+3,b.W-20,19),Ink,Font.Device);
+                    c.Label("Настройки языка Windows ↗",new(b.X+10,b.Y+23,b.W-20,19),Accent,Font.Device);
+                    c.Label("Esc, затем Win+Пробел",new(b.X+10,b.Y+43,b.W-20,15),Sub);
+                    continue;
+                }
                 if(item.Id<100){c.Label(item.Id==7?"‹":"›",new(b.X+11,b.Y,20,b.H),item.Enabled?Ink:Sub,Font.Title);continue;}
                 var entry=layouts[item.Id-100];
                 bool selected=entry.Active||Hover==item.Id;
@@ -438,6 +461,7 @@ sealed partial class Card(AudioClient client,Action<int,Tile> command,Action<int
     }
     protected override void Activate(int id){
         if(tile.TrayActions!=null){command(id,tile);Redraw(2);return;}
+        if(id==LanguageFallbackId&&Languages!=null&&languageIssue!=null){command(id,tile);return;}
         // Legacy app mixer/quick-mute IDs must not fall through to window commands or the audio pipe.
         if(id is 44 or 45||!Master&&(id is 1 or 2 or 3 or 4 or >=50 and <100))return;
         if(id is >=40 and <=43){ActivateMedia(id);return;}

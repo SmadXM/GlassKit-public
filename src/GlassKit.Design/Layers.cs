@@ -11,6 +11,15 @@ public partial class Kit
     // One immutable, neutral shell film. Ordinary groups are flat; only the outer edge catches light.
     public GlassStyle Style { get; }
     public Brush Shell { get; }
+    // Clear is an optical chrome role, not a second translucent reading panel.
+    // Only the Liquid finish with a real native backdrop uses the lighter film.
+    // Eco/Graphite/Frosted and accessibility retain their existing coverage.
+    public static double ChromeDensity(GlassStyle style,bool light,Effects effects){
+        double regular=SurfaceInk.Density(style,light,effects);
+        return style==GlassStyle.Liquid&&effects==Effects.Glass?Math.Max(light?.52:.57,regular-.10):regular;
+    }
+    public Brush ClearChrome=>Solid?Raised:ColorInk(SurfaceInk.For(Style,!Dark).Base,
+        1-(1-ChromeDensity(Style,!Dark,Profile))*Math.Clamp(Transparency/.85,0,1));
     public Brush CardFill { get; }
     public Brush Selection { get; }
     public Brush Rim { get; }

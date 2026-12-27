@@ -28,17 +28,39 @@ internal record CenterOptions
     public string[] Hidden {get;init;}=[];
     public int Version {get;init;}=1;
     public bool Has(string id)=>!Hidden.Contains(id);
-    static string FileName=>Path.Combine(SharedLook.Root,"control-center-v1.json");
-    public static CenterOptions Load(){
-        try{
-            var o=JsonSerializer.Deserialize<CenterOptions>(File.ReadAllText(FileName));
-            if(o is {Version:1,Order:not null,Hidden:not null}&&o.Order.Order().SequenceEqual(Blocks.Order()))return o;
-        }catch(Exception e) when(e is IOException or UnauthorizedAccessException or JsonException){}
-        return new();
+    internal static CenterOptions Load(string root,bool mac){
+        try{return CenterLayouts.Read(root).For(mac);}
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException){return new();}
     }
-    public void Save(){
-        Directory.CreateDirectory(SharedLook.Root);
-        File.WriteAllText(FileName+".tmp",JsonSerializer.Serialize(this));File.Move(FileName+".tmp",FileName,true);
+    internal CenterOptions Save(string root,bool mac,CenterOptions original)=>CenterLayouts.Save(root,mac,original,this);
+    internal bool Valid=>Version==1&&Order is not null&&Hidden is not null&&
+        Order.Length==Blocks.Length&&Order.Order().SequenceEqual(Blocks.Order())&&
+        Hidden.Length<=Blocks.Length&&Hidden.Distinct().Count()==Hidden.Length&&Hidden.All(Blocks.Contains);
+}
+
+// V1 remains byte-for-byte available to an older installation. Opening a panel never migrates;
+// the first explicit edit seeds *both* independent modes from the old user's layout.
+internal record CenterLayouts(int Version,CenterOptions Windows,CenterOptions Mac){
+    internal CenterOptions For(bool mac)=>mac?Mac:Windows;
+    CenterLayouts With(bool mac,CenterOptions o)=>mac?this with{Mac=o}:this with{Windows=o};
+    static string FileName(string root)=>Path.Combine(root,"control-center-layouts-v2.json");
+    static InvalidDataException Invalid()=>new("Не удалось прочитать раскладки пункта управления. Исходный файл сохранён.");
+    static CenterLayouts Parse(string json)=>JsonSerializer.Deserialize<CenterLayouts>(json) is
+        {Version:2,Windows:{Valid:true},Mac:{Valid:true}} value?value:throw Invalid();
+    internal static CenterLayouts Read(string root){
+        try{return Parse(File.ReadAllText(FileName(root)));}
+        catch(Exception e) when(e is FileNotFoundException or DirectoryNotFoundException){}
+        CenterOptions v1;
+        try{v1=JsonSerializer.Deserialize<CenterOptions>(File.ReadAllText(Path.Combine(root,"control-center-v1.json"))) is
+            {Valid:true} o?o:throw Invalid();}
+        catch(Exception e) when(e is FileNotFoundException or DirectoryNotFoundException){v1=new();}
+        return new(2,v1,v1);
+    }
+    internal static CenterOptions Save(string root,bool mac,CenterOptions original,CenterOptions requested){
+        if(!original.Valid||!requested.Valid)throw Invalid();
+        var latest=Read(root); // strict for writes, including malformed/future legacy or new profiles
+        var next=GlassKit.Core.SettingsTransaction.Merge(latest.For(mac),original,requested);
+        return GlassKit.Core.SettingsTransaction.Update(FileName(root),latest,latest.With(mac,next),Parse).For(mac);
     }
 }
 
@@ -48,6 +70,13 @@ internal static class CenterLink
     public const string MacBarTitle=MacShellIdentity.Title,MacAnchorProperty=MacShellIdentity.Anchor,MacBarSentinel=MacShellIdentity.Sentinel;
     public const string Widgets=@"Local\GlassKit.Widgets.Toggle.1",WidgetChange=@"Local\GlassKit.Widgets.Change.1",
         WidgetSettings=@"Local\GlassKit.Widgets.Hub.1",ForecastReady=@"Local\GlassKit.Widgets.Forecast.1";
+    public const string Bluetooth=@"Local\GlassKit.Center.Bluetooth.1";
+    public static bool OpenBluetooth(){
+        CloseAudio();
+        var h=FindWindowW(null,"Glass Control Center");
+        if(h!=0&&GetWindowThreadProcessId(h,out int pid)!=0)AllowSetForegroundWindow(pid);
+        return Signal(Bluetooth)||Launch("ControlCenter","--bluetooth");
+    }
     public static bool OpenWidgets(){
         CloseAudio();
         var h=FindWindowW(null,"Glass Control Center");

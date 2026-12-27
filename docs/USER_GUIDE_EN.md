@@ -1,6 +1,6 @@
 # GlassKit user guide
 
-See [the Russian guide](USER_GUIDE_RU.md) for corresponding Russian UI labels in detail. GlassKit 0.9.15 Preview is a public evaluation pre-release, not production-stable software: check the exact published release notes and evaluate it before enabling autostart.
+See [the Russian guide](USER_GUIDE_RU.md) for corresponding Russian UI labels in detail. GlassKit 0.9.28 Preview is a public evaluation pre-release, not production-stable software: check the exact published release notes and evaluate it before enabling autostart.
 
 ## Installation and first run
 
@@ -21,7 +21,7 @@ In Hub → **Glass Dock**:
 - **Режим macOS (macOS mode)** adds GlassKit's top menu and status bar. It is not Apple's desktop environment and does not recreate arbitrary application menus. Enable its keyboard shortcuts separately. Windows window buttons remain on the right.
 - Adjust icon size, hover magnification and motion.
 
-Click an icon to activate or select a window. Hover to preview; right-click for contextual actions. Shift+click requests another instance (the app may enforce single-instance behaviour); Ctrl+click cycles existing grouped windows. Drag tiles to reorder pins/running apps. Known issue in 0.9.15 Preview: a second Dock-icon click on one already-active window can fail to minimize it. The failure was reproduced during physical desktop use and the fix is deferred; use the normal Windows minimize button. The Windows icon opens Windows Start, and search opens Launcher or Windows Search when Launcher is disabled.
+Click an icon to activate or select a window. Hover to preview; right-click for contextual actions. Shift+click requests another instance (the app may enforce single-instance behaviour); Ctrl+click cycles existing grouped windows. Drag tiles to reorder pins/running apps. Repeated icon-click minimize/restore can remain application-dependent; if an icon does not minimize a window, use the normal Windows minimize button. The Windows icon opens Windows Start, and search opens Launcher or Windows Search when Launcher is disabled.
 
 The Windows hidden-icons overflow is owned by Explorer; GlassKit does not repaint third-party tray icons. GlassKit's own “More” menu lists its compacted actions.
 
@@ -120,9 +120,18 @@ From PowerShell in the extracted package root, launch a module without Hub. A re
 | An older build opens | Exit the previous copy, disable old autostart, launch from new folder |
 | Windows taskbar missing | Exit Glass Dock, then from the same package root run `.\Dock\GlassKit.Dock.exe --restore` in PowerShell; wait for restoration. If necessary, save work and restart Explorer through Task Manager or sign out/in |
 | Shortcut not working | Check option, active Dock and shortcut conflicts |
-| Repeated icon click does not minimize | Known issue in 0.9.15 Preview; use the native Windows minimize button |
+| Repeated icon click does not minimize | Application-dependent behavior; use the native Windows minimize button |
 | Missing sound controls | Check Audio, integration, playback session and Windows devices; ambiguous or unsupported actions are intentionally absent |
 | No notifications or weather | Check Windows permission, forecast coordinates and network |
 | Animation or glass performance issue | Choose Eco/Balanced and/or turn off interface animations |
 
 When reporting a problem, include the GlassKit version, affected module, Windows build, display count/DPI, theme, reproducible steps and expected/actual result. Share only test screenshots without personal documents, private notifications, clipboard contents or credentials.
+
+## Optional tools in 0.9.28
+
+- **Glass Overview**: open through the existing Hub Workspace page. Choose a visible window card with the mouse or arrow keys/Enter; Escape closes the overview. A missing or minimized preview uses an honest placeholder. Actual DWM thumbnails were verified on an isolated test desktop; real application pixels/focus across all monitors are not guaranteed.
+- **Glass Workspace Pro**: separate v2 library; explicitly refresh available windows, select, review and confirm a draft. Rename, delete and Undo operate on the v2 library only. Placement/app launching and physical native window capture remain unverified/unavailable respectively.
+- **Glass Studio**: create distinct Windows/macOS profile drafts. Explicit comparison reads only the existing current Center v2/Widgets v1 settings; no defaults substitute for missing files, no settings are applied. Shared widget layout conflicts are labeled.
+- **Glass Actions**: construct and review a supported recipe, then explicitly confirm requested actions. Drop and ordinary Workspace routes only; no shell commands, automatic launch or layout application.
+
+These additional tools are not autostart services. Keep the complete version-matched portable bundle on a local NTFS volume. They may take a moment to validate their exact package files on a background worker; a changed or incomplete bundle does not launch.

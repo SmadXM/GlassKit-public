@@ -4,6 +4,9 @@
     <Project Path="src/GlassKit.Clipboard/GlassKit.Clipboard.csproj" />
     <Project Path="src/GlassKit.Look/GlassKit.Look.csproj" />
     <Project Path="src/GlassKit.Workspace/GlassKit.Workspace.csproj" />
+    <Project Path="src/GlassKit.WorkspacePro/GlassKit.WorkspacePro.csproj" />
+    <Project Path="src/GlassKit.Studio/GlassKit.Studio.csproj" />
+    <Project Path="src/GlassKit.Actions/GlassKit.Actions.csproj" />
     <Project Path="src/GlassKit.Drop/GlassKit.Drop.csproj" />
     <Project Path="src/GlassKit.Dock/GlassKit.Dock.csproj" />
     <Project Path="src/GlassKit.Audio/GlassKit.Audio.csproj" />
@@ -13,7 +16,15 @@
     <Project Path="src/GlassKit.Rendering.Interop/GlassKit.Rendering.Interop.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/AudioIpc/AudioIpc.csproj" />
     <Project Path="tests/GlassKit.Checks/GlassKit.Checks.csproj" />
+    <Project Path="tests/GlassKit.WorkspaceProEditorReview/GlassKit.WorkspaceProEditorReview.csproj" />
+    <Project Path="tests/GlassKit.ActionsModuleReview/GlassKit.ActionsModuleReview.csproj" />
+    <Project Path="tests/GlassKit.ActionsStoreChecks/GlassKit.ActionsStoreChecks.csproj" />
+    <Project Path="tests/GlassKit.StudioChecks/GlassKit.StudioChecks.csproj" />
+    <Project Path="tests/GlassKit.StudioApplicabilityChecks/GlassKit.StudioApplicabilityChecks.csproj" />
+    <Project Path="tests/GlassKit.StudioObservedChecks/GlassKit.StudioObservedChecks.csproj" />
+    <Project Path="tests/GlassKit.StudioStoreChecks/GlassKit.StudioStoreChecks.csproj" />
   </Folder>
   <Folder Name="/tests/Audio03/">
     <Project Path="tests/Audio03/GlassKit.AudioChecks.csproj" />

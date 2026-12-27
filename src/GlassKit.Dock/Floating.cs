@@ -5,6 +5,30 @@ using System.Windows.Media;
 
 namespace GlassKit.Dock;
 
+internal enum FloatingHideAction { Stop,Retry,Evaluate }
+
+// One pending leave owns the retry cadence. This is not a periodic pointer
+// poll: a visible protected/inside/kept panel returns Stop, and a fresh
+// mouseleave gets the existing 520 ms delay. Only transient input uncertainty
+// retains a pending exit, with an upper-bounded low-frequency cadence.
+internal struct FloatingHideRetry{
+    int attempt,unavailable;
+    internal void Reset()=>attempt=unavailable=0;
+    internal int NextMilliseconds(bool cursorAvailable=true){
+        // A locked/unavailable input desktop must not leave a permanent
+        // retry loop. Real release waiting is different: long drags remain
+        // pending until release, inside/kept, or the normal fullscreen stop.
+        if(cursorAvailable)unavailable=0;
+        else if(++unavailable>4)return 0;
+        int delay=attempt switch{0=>120,1=>240,2=>480,_=>520};
+        attempt=Math.Min(attempt+1,3);
+        return delay;
+    }
+    internal static FloatingHideAction Decide(bool cursorAvailable,bool outsideEligible,bool buttonHeld)=>
+        !cursorAvailable?FloatingHideAction.Retry:!outsideEligible?FloatingHideAction.Stop:
+        buttonHeld?FloatingHideAction.Retry:FloatingHideAction.Evaluate;
+}
+
 sealed partial class Dock
 {
     [StructLayout(LayoutKind.Sequential)]
@@ -27,6 +51,7 @@ sealed partial class Dock
     readonly bool[] floatingShown=new bool[3];
     readonly DispatcherTimer floatingLeave=new(){Interval=TimeSpan.FromMilliseconds(520)};
     long floatingPopupUntil;
+    FloatingHideRetry floatingRetry;
     bool centerPinned;
     bool Floating=>!local.Bar.ReserveSpace&&local.Bar.AutoHideFloating;
     bool CenterKept=>CenterKeptVisible(local.Bar,centerPinned);
@@ -54,7 +79,7 @@ sealed partial class Dock
     }
 
     void ResetFloating(){
-        floatingLeave.Stop();floatingPopupUntil=0;
+        floatingLeave.Stop();floatingRetry.Reset();floatingPopupUntil=0;
         for(int i=0;i<floatingSensors.Length;i++){
             floatingSensors[i]?.Dispose();
             floatingSensors[i]=null;
@@ -67,8 +92,8 @@ sealed partial class Dock
     void UpdateFloatingSensors(Point target){
         if(!Floating){centerPinned=false;ResetFloating();return;}
         Place(0,Width,target.X);
-        Place(1,widgetWidth,Center(widgetWidth,true));
-        Place(2,trayWidth,Center(trayWidth,false));
+        Place(1,MacActive?0:widgetWidth,Center(widgetWidth,true));
+        Place(2,MacActive?0:trayWidth,Center(trayWidth,false));
         void Place(int index,int width,int center){
             if(width<=0||index==2&&trayOverflowSensorBlocked){
                 floatingSensors[index]?.Dispose();
@@ -172,8 +197,9 @@ sealed partial class Dock
         }
     }
 
+    internal static bool FloatingEdgeAllowed(bool macActive,int index)=>index==0||!macActive&&index is 1 or 2;
     void RevealFloating(int index){
-        if(floatingShown[index]||hiding||index==2&&trayOverflowSensorBlocked)return;
+        if(!FloatingEdgeAllowed(MacActive,index)||floatingShown[index]||hiding||index==2&&trayOverflowSensorBlocked)return;
         floatingShown[index]=true;
         SyncFloatingMarker(index);
         switch(index){
@@ -187,6 +213,7 @@ sealed partial class Dock
     void ScheduleFloatingHide(){
         if(!disposed&&Floating&&!hiding&&!floatingLeave.IsEnabled&&
             FloatingNeedsLeave(CenterKept,floatingShown[0],floatingShown[1],floatingShown[2])){
+            floatingRetry.Reset();
             floatingLeave.Interval=TimeSpan.FromMilliseconds(520);
             floatingLeave.Start();
         }
@@ -194,7 +221,9 @@ sealed partial class Dock
 
     void CheckFloating(){
         floatingLeave.Stop();
-        if(disposed||hiding||!Floating)return;
+        if(disposed||hiding||!Floating||!FloatingNeedsLeave(CenterKept,floatingShown[0],floatingShown[1],floatingShown[2])){
+            floatingRetry.Reset();return;
+        }
         if(Fullscreen(monitor)){full=true;Hide();return;}
         long remaining=floatingPopupUntil-Environment.TickCount64;
         if(remaining>0){
@@ -202,21 +231,37 @@ sealed partial class Dock
             floatingLeave.Start();
             return;
         }
+        bool available=GetCursorPos(out var cursor);
+        bool outsideCenter=!CenterKept&&floatingShown[0]&&available&&!floatingBounds[0].Contains(cursor);
+        bool outsideWeather=floatingShown[1]&&available&&!floatingBounds[1].Contains(cursor);
+        bool outsideTray=!trayOverlapsFlyout&&floatingShown[2]&&available&&!floatingBounds[2].Contains(cursor);
+        // Keep the existing protected states intact. A transient mouse button
+        // down outside our eligible panels used to discard this one-shot exit;
+        // mouse-up on a different HWND would never wake us again.
+        bool centerEligible=outsideCenter&&(open==null||open==":language:"||open==":tray-more:")&&!settings.SearchVisible&&
+            !KeepCardForKeyboard(GetForegroundWindow(),Handle,card?.InputHandle??0,Focus>=0)&&!ShellSurface(GetForegroundWindow());
+        bool centerWindow=IsWindowVisible(CenterLink.FindWindowW(null,"Glass Control Center"));
+        bool trayEligible=outsideTray&&open is not (":language:" or ":tray-more:")&&!centerWindow&&
+            !Overflow.Visible&&!IsWindowVisible(CenterLink.FindWindowW("GlassKit023","Glass Audio"));
+        bool pending=centerEligible||outsideWeather&&!centerWindow||trayEligible;
+        var action=FloatingHideRetry.Decide(available,pending,pending&&GetAsyncKeyState(1)<0);
+        if(action==FloatingHideAction.Retry){
+            int delay=floatingRetry.NextMilliseconds(available);
+            if(delay>0){floatingLeave.Interval=TimeSpan.FromMilliseconds(delay);floatingLeave.Start();}
+            else floatingRetry.Reset();
+            return;
+        }
+        floatingRetry.Reset();
         floatingLeave.Interval=TimeSpan.FromMilliseconds(520);
-        if(!GetCursorPos(out var cursor)||GetAsyncKeyState(1)<0)return;
-        if(!CenterKept&&floatingShown[0]&&Pressed<0&&GetCapture()!=Handle&&
-            !floatingBounds[0].Contains(cursor)&&
-            (open==null||open==":language:"||open==":tray-more:")&&!settings.SearchVisible&&
-            !KeepCardForKeyboard(GetForegroundWindow(),Handle,card?.InputHandle??0,Focus>=0)&&!ShellSurface(GetForegroundWindow())){
+        if(action==FloatingHideAction.Stop)return;
+        if(centerEligible&&Pressed<0&&GetCapture()!=Handle){
             floatingShown[0]=false;
             dwell.Stop();Hot(-1);ResetWave();Redraw(10);SyncFloatingMarker(0);
         }
-        bool center=IsWindowVisible(CenterLink.FindWindowW(null,"Glass Control Center"));
-        if(floatingShown[1]&&!floatingBounds[1].Contains(cursor)&&!center){
+        if(outsideWeather&&!centerWindow){
             floatingShown[1]=false;widgets?.Park();SyncFloatingMarker(1);
         }
-        if(!trayOverflowSuspended&&floatingShown[2]&&!floatingBounds[2].Contains(cursor)&&open is not (":language:" or ":tray-more:")&&!center&&
-            !Overflow.Visible&&!IsWindowVisible(CenterLink.FindWindowW("GlassKit023","Glass Audio"))){
+        if(trayEligible){
             floatingShown[2]=false;tray?.Park();SyncFloatingMarker(2);
         }
     }

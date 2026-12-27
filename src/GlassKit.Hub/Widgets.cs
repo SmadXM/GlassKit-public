@@ -11,7 +11,7 @@ sealed partial class Hub
         var results=Stack();
         void Save(WidgetOptions next){
             try{
-                next.Save(SharedLook.Root);CenterLink.Signal(CenterLink.WidgetChange);RenderPage();
+                o=next.Save(SharedLook.Root,o);CenterLink.Signal(CenterLink.WidgetChange);RenderPage();
             }catch(Exception){MessageBox.Show(this,"Не удалось сохранить параметры виджетов.");}
         }
         TextBox Input(string label,string text)=>new(){Text=text,ToolTip=label,MaxLength=80,FontSize=14,

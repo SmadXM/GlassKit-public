@@ -306,76 +306,80 @@ sealed class Engine : IDisposable
             Publish();
         });
     }
-    public void SetQuickPlayback(string path,bool expected,bool desired,Func<bool> valid){
-        Post(()=>{
-            if(!valid()||desired==expected||path==SystemKey||!Path.IsPathFullyQualified(path))return;
+    // Source-only transport integration: result is produced on the MTA after the provider
+    // returns. Partial multi-stream changes are Unconfirmed, never silently acknowledged.
+    void Submit(Func<AudioDelivery> run,Action<AudioDelivery>? done){
+        if(Volatile.Read(ref stopping)==0){
             try{
-                // Fresh scan prevents a just-created/reordered session from silently becoming
-                // part of the target. Recheck all live channels, no mixed-state guessing.
+                if(work.TryAdd(()=>{
+                    AudioDelivery result;
+                    try{result=run();}
+                    catch(Exception){result=AudioDelivery.Unconfirmed;Publish("Не удалось применить изменение");}
+                    done?.Invoke(result);
+                }))return;
+            }catch(InvalidOperationException){}
+        }
+        done?.Invoke(AudioDelivery.Rejected);
+    }
+    public void SetQuickPlayback(string path,bool expected,bool desired,Func<bool> valid,Action<AudioDelivery>? done=null){
+        Submit(()=>{
+            if(!valid()||desired==expected||path==SystemKey||!Path.IsPathFullyQualified(path))return AudioDelivery.Rejected;
+            bool attempted=false;
+            try{
                 Scan();
                 var selected=streams.Where(s=>s.Path.Equals(path,StringComparison.OrdinalIgnoreCase)&&Alive(s)&&
                     Identity.PathFor(s.Pid).Equals(path,StringComparison.OrdinalIgnoreCase)).Where(s=>{s.Control.GetState(out int st);return st!=2;}).ToArray();
-                if(QuickAudioPolicy.MutesMatch(selected.Select(s=>{s.Volume.GetMute(out int observed);return observed!=0;}),expected)&&valid()){
-                    foreach(var stream in selected){
-                        if(!valid()||!Alive(stream)||!Identity.PathFor(stream.Pid).Equals(path,StringComparison.OrdinalIgnoreCase))break;
-                        stream.Volume.GetMute(out int observed);if((observed!=0)!=expected)break;
-                        stream.Volume.SetMute(desired?1:0,source);
-                    }
+                if(!QuickAudioPolicy.MutesMatch(selected.Select(s=>{s.Volume.GetMute(out int observed);return observed!=0;}),expected)||!valid())
+                    return AudioDelivery.Rejected;
+                foreach(var stream in selected){
+                    if(!valid()||!Alive(stream)||!Identity.PathFor(stream.Pid).Equals(path,StringComparison.OrdinalIgnoreCase))
+                        return attempted?AudioDelivery.Unconfirmed:AudioDelivery.Rejected;
+                    stream.Volume.GetMute(out int observed);
+                    if((observed!=0)!=expected)return attempted?AudioDelivery.Unconfirmed:AudioDelivery.Rejected;
+                    attempted=true;stream.Volume.SetMute(desired?1:0,source);
                 }
-            }catch(COMException){}
-            Publish();
-        });
+                return AudioDelivery.Applied;
+            }finally{Publish();}
+        },done);
     }
-    public void SetMaster(string endpoint,Func<bool> valid,int? volume,bool? mute){
-        Post(()=>{
-            if(!valid()||master==null||endpoint!=primary||devices==null)return;
+    public void SetMaster(string endpoint,Func<bool> valid,int? volume,bool? mute,Action<AudioDelivery>? done=null){
+        Submit(()=>{
+            if(!valid()||master==null||endpoint!=primary||devices==null)return AudioDelivery.Rejected;
             devices.GetDefaultAudioEndpoint(0,1,out var actual);
             try{
                 actual.GetId(out var current);
-                if(current!=endpoint)return;
+                if(current!=endpoint||!valid())return AudioDelivery.Rejected;
                 if(volume is >=0 and <=100)master.SetScalar(volume.Value/100f,source);
                 if(mute!=null)master.SetMute(mute.Value?1:0,source);
             }finally{Drop(actual);}
-            Publish();
-        });
+            Publish();return AudioDelivery.Applied;
+        },done);
     }
-    public void Apply(string path, Func<bool> valid, int? level = null, int? delta = null, bool? muted = null, string? route = null,string? instance=null)
-    {
-        Post(() =>
-        {
-            if (!valid()) return;
-            var selected = streams.Where(s => s.Path.Equals(path, StringComparison.OrdinalIgnoreCase) && (instance==null||s.Instance==instance) && Alive(s)).ToArray();
-            if (selected.Length == 0 || instance!=null&&selected.Length!=1) { Refresh(); return; }
-            string? error = null;
-            try
-            {
-                if (route != null)
-                {
-                    var pids = selected.Select(s => s.Pid).Distinct().ToArray();
-                    bool ok = path != SystemKey && (route == "" || outputs.Any(d => d.Id == route)) &&
-                      policy?.Assign(pids, route, pid => valid() && selected.Any(s => s.Pid == pid && Alive(s))) == true;
-                    if (!ok) error = "Назначение не подтверждено";
-                    Scan();
-                }
-                else
-                {
-                    if (delta.HasValue)
-                    {
-                        var first = selected.FirstOrDefault(s => { s.Control.GetState(out int state); return state == 1; }) ?? selected[0];
-                        first.Volume.GetVolume(out float now);
-                        level = (int)Math.Round(now * 100) + delta;
-                    }
-                    foreach (var s in selected)
-                    {
-                        if (!valid() || !Alive(s)) break;
-                        if (level.HasValue) s.Volume.SetVolume(Math.Clamp(level.Value, 0, 100) / 100f, source);
-                        if (muted.HasValue) s.Volume.SetMute(muted.Value ? 1 : 0, source);
-                    }
-                }
+    public void Apply(string path,Func<bool> valid,int? level=null,int? delta=null,bool? muted=null,string? route=null,string? instance=null,Action<AudioDelivery>? done=null){
+        Submit(()=>{
+            if(!valid())return AudioDelivery.Rejected;
+            var selected=streams.Where(s=>s.Path.Equals(path,StringComparison.OrdinalIgnoreCase)&&(instance==null||s.Instance==instance)&&Alive(s)).ToArray();
+            if(selected.Length==0||instance!=null&&selected.Length!=1){Refresh();return AudioDelivery.Rejected;}
+            if(route!=null){
+                var pids=selected.Select(s=>s.Pid).Distinct().ToArray();
+                if(path==SystemKey||route!=""&&!outputs.Any(d=>d.Id==route)||policy==null)return AudioDelivery.Rejected;
+                bool ok=policy.Assign(pids,route,pid=>valid()&&selected.Any(s=>s.Pid==pid&&Alive(s)));
+                Scan();Publish(ok?null:"Назначение не подтверждено");
+                return ok?AudioDelivery.Applied:AudioDelivery.Unconfirmed;
             }
-            catch (Exception) { error = "Не удалось применить изменение"; }
-            Publish(error);
-        });
+            if(delta.HasValue){
+                var first=selected.FirstOrDefault(s=>{s.Control.GetState(out int state);return state==1;})??selected[0];
+                first.Volume.GetVolume(out float now);level=(int)Math.Round(now*100)+delta;
+            }
+            bool attempted=false;
+            foreach(var s in selected){
+                if(!valid()||!Alive(s)){Publish();return attempted?AudioDelivery.Unconfirmed:AudioDelivery.Rejected;}
+                attempted=true;
+                if(level.HasValue)s.Volume.SetVolume(Math.Clamp(level.Value,0,100)/100f,source);
+                if(muted.HasValue)s.Volume.SetMute(muted.Value?1:0,source);
+            }
+            Publish();return AudioDelivery.Applied;
+        },done);
     }
     public void Dispose()
     {

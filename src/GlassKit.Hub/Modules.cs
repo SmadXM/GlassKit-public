@@ -58,15 +58,16 @@ sealed partial class Hub
         }
         return pid;
     }
-    static async Task<Module> Probe(string id){
-        var pid=ProcessId(id);
-        string? path=Locate(id);
+    static Task<Module> Probe(string id)=>Probe(id,null,null);
+    static async Task<Module> Probe(string id,int? knownPid,string? knownPath){
+        var pid=knownPid??ProcessId(id);
+        string? path=knownPath??Locate(id);
         Reply? reply=null;
         if(pid!=0){
             try{
                 using var process=Process.GetProcessById(pid);
                 path=process.MainModule?.FileName;
-                var status=await ModuleControl.Ask(id);
+                var status=await ModuleControl.Ask(id,targetPid:pid);
                 if(status.Pid==pid&&status.Commands.Contains("stop"))reply=status;
             }catch(Exception){return new(id,path,"",pid,null,"Нет связи");}
         }
@@ -79,16 +80,16 @@ sealed partial class Hub
     }
     static async Task<Module> Start(string id,string path){
         if(Packages.Read(id) is {} selected&&Packages.Active(id)==path)Packages.Verify(id,selected.Current);
-        if(ProcessId(id)==0){
-            using var process=Process.Start(new ProcessStartInfo(path){WorkingDirectory=Path.GetDirectoryName(path)!,UseShellExecute=false});
-            if(process==null)throw new IOException("Не удалось запустить модуль");
+        int existing;
+        try{existing=ProcessId(id);}
+        catch(Exception e) when(e is System.ComponentModel.Win32Exception or UnauthorizedAccessException){
+            throw new IOException($"Не удалось проверить существующий процесс Glass {id}: {e.Message}",e);
         }
-        for(int i=0;i<12;i++){
-            await Task.Delay(180);
-            var m=await Probe(id);
-            if(m.Reply!=null&&string.Equals(m.Path,path,StringComparison.OrdinalIgnoreCase))return m;
-        }
-        throw new IOException("Модуль не подтвердил запуск. Проверьте версию и работающие экземпляры.");
+        using var child=existing==0?ModuleStartup.Launch(id,path):null;
+        return await ModuleStartup.WaitAsync<Module>(id,child,async pid=>{
+            var m=await Probe(id,pid,pid.HasValue?path:null);
+            return m.Reply!=null&&(!pid.HasValue||m.Pid==pid)&&string.Equals(m.Path,path,StringComparison.OrdinalIgnoreCase)?m:null;
+        });
     }
     static async Task Stop(Module m){
         using var process=Process.GetProcessById(m.Pid);
@@ -115,7 +116,7 @@ sealed partial class Hub
             foreach(var result in results){
                 if(result.Running)launchErrors.Remove(result.Id);
                 var m=launchErrors.TryGetValue(result.Id,out var reason)?result with{Error=reason}:result;
-                if(!modules.TryGetValue(m.Id,out var prior)||(prior with{Reply=m.Reply})!=m||prior.Reply?.Link!=m.Reply?.Link||prior.Fault!=m.Fault)changed=true;
+                if(!modules.TryGetValue(m.Id,out var prior)||(prior with{Reply=m.Reply})!=m||prior.Reply?.Link!=m.Reply?.Link||prior.Reply?.ShellMode!=m.Reply?.ShellMode||prior.Fault!=m.Fault)changed=true;
                 modules[m.Id]=m;
             }
             if(changed&&!HasQuery&&!sendingDock&&System.Windows.Input.Mouse.Captured==null&&page is 0 or 1 or 3 or 4 or 5 or 7)RenderPage();
@@ -140,13 +141,7 @@ sealed partial class Hub
     const string Key=@"Software\Microsoft\Windows\CurrentVersion\Run";
     static string? Startup(string id)=>Registry.GetValue(@"HKEY_CURRENT_USER\"+Key,"Glass"+id,null) as string;
     static string Command(string id,string path)=>"\""+path+"\""+(id=="Audio"?" --background":"");
-    static void Register(string id,string path,bool enabled){
-        using var key=Registry.CurrentUser.CreateSubKey(Key);
-        string cmd=Command(id,path);
-        if(Startup(id) is {} current&&!current.Equals(cmd,StringComparison.OrdinalIgnoreCase))
-            throw new IOException("Для автозапуска уже выбран другой экземпляр. Отключите его в настройках модуля.");
-        if(enabled)key.SetValue("Glass"+id,cmd);else key.DeleteValue("Glass"+id,false);
-    }
+    static void Register(string id,string path,bool enabled)=>StartupRegistration.Change(id,Command(id,path),enabled);
     static void Folder(string path)=>Process.Start(new ProcessStartInfo("explorer.exe"){ArgumentList={path}})?.Dispose();
     FrameworkElement Catalog(){
         string[] labels=["Все доступные","Установленные","Запущенные"];
@@ -160,7 +155,7 @@ sealed partial class Hub
                 var launch=kit.Button(m.Running?"Остановить":"Запустить",()=>Run(()=>Switch(m)));
                 var open=kit.Button("Настройки",()=>Run(()=>Configure(m)));
                 launch.IsEnabled=open.IsEnabled=m.CanControl;
-                var auto=kit.GlassToggle("Автозапуск "+m.Name,Startup(m.Id)==Command(m.Id,m.Path),v=>Run(()=>{Register(m.Id,m.Path,v);return Task.CompletedTask;}));
+                var auto=kit.GlassToggle("Автозапуск "+m.Name,StartupRegistration.Owned(m.Id,Command(m.Id,m.Path)),v=>Run(()=>{Register(m.Id,m.Path,v);return Task.CompletedTask;}));
                 group.Children.Add(Gap(14));
                 group.Children.Add(Row((107,launch),(8,Gap(1)),(104,open),(90,kit.Button("Папка",()=>Folder(Path.GetDirectoryName(m.Path)!),"Ghost")),
                     (0,Gap(1)),(88,T("Автозапуск",13)),(44,auto)));

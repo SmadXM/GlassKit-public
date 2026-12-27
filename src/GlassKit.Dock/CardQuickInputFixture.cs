@@ -1,5 +1,5 @@
 using System.IO.Pipes;
-using System.Text.Json;
+
 using System.Windows.Interop;
 
 namespace GlassKit.Dock;
@@ -9,6 +9,11 @@ sealed partial class Card
 {
     [DllImport("user32",SetLastError=true)] static extern bool SetThreadDesktop(nint desktop);
     [DllImport("user32",SetLastError=true)] static extern nint SendMessageTimeoutW(nint h,uint m,nint w,nint l,uint flags,uint timeout,out nint result);
+    // Null on every production Card: private acceptance can observe actual native placement.
+    Action? fixturePlacementObserved;
+    [DllImport("user32",EntryPoint="GetKeyState")] static extern short FixtureKeyState(int key);
+    [DllImport("user32",EntryPoint="GetKeyboardState")] static extern bool FixtureGetKeyboardState([Out] byte[] state);
+    [DllImport("user32",EntryPoint="SetKeyboardState")] static extern bool FixtureSetKeyboardState(byte[] state);
     internal static void ReviewQuickPointer(nint desktop,Action<string,bool> check){
         using var target=new HwndSource(new HwndSourceParameters("GlassKit quick audio test target"){
             Width=180,Height=80,WindowStyle=0x10CF0000,PositionX=40,PositionY=60});
@@ -23,23 +28,24 @@ sealed partial class Card
         var wire=new System.Collections.Concurrent.ConcurrentQueue<AudioCommand>();
         var relay=Task.Run(async ()=>{
             await server.WaitForConnectionAsync(stop.Token);
-            using var reader=new StreamReader(server,leaveOpen:true);
-            using var writer=new StreamWriter(server,leaveOpen:true){AutoFlush=true};
             var current=snapshot;
-            await writer.WriteLineAsync(JsonSerializer.Serialize(current).AsMemory(),stop.Token);
-            while(await reader.ReadLineAsync(stop.Token) is {} line){
-                var cmd=JsonSerializer.Deserialize<AudioCommand>(line)??throw new InvalidDataException("Null fixture command");
+            await AudioWire.Write(server,new(2,"state",State:current),AudioWire.StateLimit,stop.Token);
+            while(!stop.IsCancellationRequested){
+                AudioFrame request;
+                try{request=await AudioWire.Read(server,AudioWire.CommandLimit,stop.Token);}catch(EndOfStreamException){break;}
+                var cmd=request.Command??throw new InvalidDataException("Null fixture command");
                 wire.Enqueue(cmd);
-                // Record only; never invoke real Windows audio. Master and app commands
-                // can be distinguished exactly by the private wire.
                 if(cmd.Path==":master:"&&cmd.Action=="mute")current=current with{Master=master with{Muted=cmd.Value==1}};
-                await writer.WriteLineAsync(JsonSerializer.Serialize(current).AsMemory(),stop.Token);
+                await AudioWire.Write(server,new(2,"state",State:current),AudioWire.StateLimit,stop.Token);
+                await AudioWire.Write(server,new(2,"ack",request.Id,Result:AudioDelivery.Applied),AudioWire.StateLimit,stop.Token);
             }
         });
         Card? receiver=null;
         using var client=new AudioClient(s=>{receiver?.Audio(s);if(s!=null)ready.Set();},pipe);
         var routes=new System.Collections.Concurrent.ConcurrentQueue<int>();
         using var card=new Card(client,(id,_)=>routes.Enqueue(id),static _=>{});
+        int placementSerial=0;
+        card.fixturePlacementObserved=()=>Interlocked.Increment(ref placementSerial);
         card.Config=new(){Theme=Theme.Dark,Effects=Effects.Eco,Motion=0,Pins=[]};
         card.tile=new(new(path,"Fixture",path),[new(target.Handle,Environment.ProcessId,"Fixture",path)],true);
         card.state=snapshot;card.showing=true;card.pin=new(550,750);card.Layout();
@@ -57,8 +63,9 @@ sealed partial class Card
                 var b=action.Bounds;
                 int x=pad+(int)((b.X+b.W/2)*scale),y=pad+(int)((b.Y+b.H/2)*scale);
                 nint coord=(nint)(((uint)(ushort)y<<16)|(ushort)x);
-                void Msg(uint id,nint flags){
-                    if(SendMessageTimeoutW(hwnd,id,flags,coord,2,1400,out _)==0)throw new IOException($"Private message {id:X} timed out");
+                nint Msg(uint id,nint flags){
+                    if(SendMessageTimeoutW(hwnd,id,flags,coord,2,1400,out var result)==0)throw new IOException($"Private message {id:X} timed out");
+                    return result;
                 }
                 check("private app preview contains no mixer/quick-mute/microphone/unknown player buttons",
                     !card.Items.Any(i=>i.Id is 1 or 2 or 3 or >=40 and <=45)&&card.Items.Any(i=>i.Id==30&&i.Enabled));
@@ -76,6 +83,79 @@ sealed partial class Card
                 Msg(0x202,0);
                 Thread.Sleep(150);
                 check("actual preview click issues no audio IPC",wire.IsEmpty&&routes.IsEmpty);
+                // Exercise the real overflow Card on this private desktop. The command
+                // receiver only records IDs, so native shell/Audio/CC are never launched.
+                routes.Clear();
+                int placementBefore=0;
+                card.Ui.InvokeAsync(()=>{
+                    placementBefore=Volatile.Read(ref placementSerial);
+                    var (_,_,more)=Dock.PlanTray(new(),74,52);
+                    card.tile=new(new(":tray-more:","Ещё","fixture"),[],false,TrayActions:more);
+                    card.actions=true;card.Focus=-1;card.ClearInteraction();card.Layout();card.showing=true;
+                    card.Show(card.pin.X,card.pin.Y);
+                }).Task.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+                bool placed=SpinWait.SpinUntil(()=>Volatile.Read(ref placementSerial)>placementBefore,2000);
+                check("private overflow native placement acknowledged after new Show request",placed);
+                if(!placed)throw new IOException("Private overflow placement did not finish");
+                check("ultra-compact overflow rows are named and enabled in actual Card layout",
+                    card.Items.Select(i=>i.Id).SequenceEqual(new[]{2,6,5,3,9})&&card.Items.All(i=>i.Enabled&&i.Role==Role.Button&&i.Name.Length>0));
+                // Get/SetKeyboardState operate only on the owning private STA's
+                // table. No AttachThreadInput, SendInput, global or physical keys.
+                // A fixture cannot assume the user is not holding Shift elsewhere.
+                byte[] KeyboardState(){
+                    byte[] state=new byte[256];
+                    if(!FixtureGetKeyboardState(state))throw new IOException("Private keyboard table unavailable");
+                    return state;
+                }
+                byte[] original=card.Ui.InvokeAsync(KeyboardState).Task.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+                void SetShift(bool shifted){
+                    byte[] next=(byte[])original.Clone();
+                    foreach(int key in new[]{0x10,0xA0,0xA1})next[key]&=0x7f;
+                    if(shifted){next[0x10]|=0x80;next[0xA0]|=0x80;}
+                    card.Ui.InvokeAsync(()=>{
+                        if(!FixtureSetKeyboardState(next)||!KeyboardState().SequenceEqual(next)||(FixtureKeyState(16)<0)!=shifted)
+                            throw new IOException("Private keyboard modifier readback failed");
+                        card.Focus=-1;
+                    }).Task.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+                }
+                void Navigate(bool shifted,int[] expected,int route){
+                    SetShift(shifted);
+                    string label=shifted?"Shift+Tab":"Tab";
+                    var actual=new List<int>();
+                    for(int i=0;i<expected.Length;i++){
+                        nint result=Msg(0x100,9);
+                        var sample=card.Ui.InvokeAsync(()=>(card.Focus,card.InputHandle,card.Visible,Shift:FixtureKeyState(16)<0)).Task.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+                        actual.Add(sample.Focus);
+                        check($"private {label} {i+1}: native={result} focus={sample.Focus} expected={expected[i]} hwnd={sample.InputHandle:X} visible={sample.Visible} queueShift={sample.Shift}",
+                            result==1&&sample.Focus==expected[i]&&sample.InputHandle==hwnd&&sample.Visible&&sample.Shift==shifted);
+                    }
+                    check(shifted?"five real Shift+Tab messages reverse to the first overflow action":"five real Tab input messages reach compact overflow calendar",
+                        actual.SequenceEqual(expected)&&card.Focus==route);
+                    nint keyDown=Msg(0x100,13),keyUp=Msg(0x101,13);
+                    check($"private {label} Enter native down={keyDown} up={keyUp}",keyDown==1&&keyUp==1);
+                    check(shifted?"reverse keyboard Enter dispatches its selected overflow command exactly once":"keyboard Enter dispatches the selected overflow command exactly once",
+                        routes.SequenceEqual(new[]{route})&&wire.IsEmpty);
+                }
+                try{
+                    Navigate(false,[2,6,5,3,9],9);
+                    if(!SpinWait.SpinUntil(()=>card.InputHandle==0,2000))throw new IOException("Private overflow did not hide after Enter");
+                    routes.Clear();
+                    card.Ui.InvokeAsync(()=>{
+                        placementBefore=Volatile.Read(ref placementSerial);
+                        card.Focus=-1;card.ClearInteraction();card.Layout();card.showing=true;
+                        card.Show(card.pin.X,card.pin.Y);
+                    }).Task.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+                    bool reopened=SpinWait.SpinUntil(()=>Volatile.Read(ref placementSerial)>placementBefore,2000);
+                    check("private overflow reopens on its same native HWND for reverse traversal",reopened&&card.InputHandle==hwnd);
+                    if(!reopened||card.InputHandle!=hwnd)throw new IOException("Private overflow reverse placement did not finish");
+                    Navigate(true,[9,3,5,6,2],2);
+                    if(!SpinWait.SpinUntil(()=>card.InputHandle==0,2000))throw new IOException("Private reverse overflow did not hide after Enter");
+                }finally{
+                    bool restored=card.Ui.InvokeAsync(()=>FixtureSetKeyboardState(original)&&KeyboardState().SequenceEqual(original))
+                        .Task.WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+                    check("private owning STA keyboard table restored byte-for-byte",restored);
+                    if(!restored)throw new IOException("Private keyboard table restore failed");
+                }
                 // Separate master sound surface still uses the established Audio IPC,
                 // rather than deleting the global mixer to satisfy the app-card change.
                 card.Ui.InvokeAsync(()=>{

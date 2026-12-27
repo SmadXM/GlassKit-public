@@ -62,6 +62,9 @@ sealed partial class Center{
             var settled=window.frame.Child;var calendar=window.calendarUi;Pump(200);
             Require(ReferenceEquals(settled,window.frame.Child)&&ReferenceEquals(calendar,window.calendarUi),"fast snapshot leaves first frame stable");
             window.Record("InboxSettled",directory,demo.Title);
+            feed.Subsequent=new(TaskCreationOptions.RunContinuationsAsynchronously);feed.Changed();Until(()=>feed.Calls==2,1000);
+            var next=demo with{Id=103,Key="fixture-two",Title="Synthetic second snapshot"};feed.Subsequent.TrySetResult([demo,next]);Until(()=>!window.inboxReading,1200);Pump(50);
+            Require(Children<TextBlock>(window.frame).Any(x=>x.Text==next.Title)&&ReferenceEquals(settled,window.frame.Child)&&ReferenceEquals(calendar,window.calendarUi),"settled live delivery updates the existing notification root and calendar");
             feed=Start();feed.Subsequent=new(TaskCreationOptions.RunContinuationsAsynchronously);
             feed.Changed();Pump(20);feed.Initial.TrySetResult([]);
             Until(()=>feed.Calls==2,150);Require(feed.Calls==2&&!window.IsVisible,"initial concurrent event coalesced before first frame");
@@ -101,10 +104,15 @@ sealed partial class Center{
                 Pump(45);
                 double y=(grid.RenderTransform as TranslateTransform)?.Y??0;
                 Require(Math.Abs(y)>1&&Math.Abs(y)<80,"mid-animation month grid has visible directional travel");
-                rows.Add($"Forward month move at ~45ms: {y:F2} DIP");window.Record("CalendarMonthMid",directory,"Уведомления");
+                rows.Add($"Forward month move at ~45ms: {y:F2} DIP");
                 Require(y>0,"forward motion enters from below");
-                Wheel(120);Pump(45);double previousY=(grid.RenderTransform as TranslateTransform)?.Y??0;
-                Require(previousY<-.5&&window.month==month,"rapid reverse detent enters from above and returns month");
+                var reverseClock=Stopwatch.StartNew(); Wheel(120);rows.Add($"Reverse wheel elapsed {reverseClock.Elapsed.TotalMilliseconds:F2}ms; immediate {((TranslateTransform)grid.RenderTransform).Y:F2}; animated {((TranslateTransform)grid.RenderTransform).HasAnimatedProperties}");Pump(45);rows.Add($"Reverse pump elapsed {reverseClock.Elapsed.TotalMilliseconds:F2}ms");double previousY=(grid.RenderTransform as TranslateTransform)?.Y??0;
+                rows.Add($"Reverse sample: {previousY:F2} DIP; actual month {window.month:yyyy-MM}; expected {month:yyyy-MM}");
+                Require(window.month==month,"rapid reverse detent returns month");
+                if(reverseClock.Elapsed.TotalMilliseconds>=200&&Math.Abs(previousY)<.1)
+                    rows.Add("SKIP reverse mid-frame direction: dispatcher sample arrived after animation duration; direction not measured");
+                else Require(previousY<-.5,"rapid reverse detent enters from above");
+                window.Record("CalendarMonthMid",directory,"Уведомления");
                 rows.Add($"Reverse month move at ~45ms: {previousY:F2} DIP");
                 Pump(220);Require(Math.Abs((grid.RenderTransform as TranslateTransform)?.Y??0)<.1&&Math.Abs(grid.Opacity-1)<.01,"month transition settles with no residual offset or opacity");
             }else rows.Add("SKIP animated path: Windows reduce motion active");

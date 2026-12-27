@@ -21,8 +21,9 @@ internal readonly record struct TaskForegroundStamp(nint Window,int Pid,int Thre
         return thread!=0&&pid>0&&Desktop.IsWindowVisible(target)&&!Desktop.IsIconic(target)
             ?new(target,pid,thread):default;
     }
-    internal bool Matches(WindowInfo target)=>Window==target.Handle&&Pid==target.Pid&&
-        (target.OwnerThread==0||Thread==target.OwnerThread)&&Current==target.Handle;
+    internal bool Identifies(WindowInfo target)=>Window==target.Handle&&Window!=0&&Pid==target.Pid&&Thread!=0&&
+        (target.OwnerThread==0||Thread==target.OwnerThread);
+    internal bool Matches(WindowInfo target)=>Identifies(target)&&Current==target.Handle;
     internal nint Current{
         get{
             if(Window==0||Thread==0||Pid<=0)return 0;
@@ -75,8 +76,8 @@ static class Desktop
     [DllImport("user32")] static extern bool EnumDisplayMonitors(nint dc,nint clip,MonitorProc fn,nint arg);
     [DllImport("user32")] static extern bool GetMonitorInfoW(nint h,ref MonitorInfo info);
     [DllImport("shcore")] static extern int GetDpiForMonitor(nint h,int type,out uint x,out uint y);
-    [DllImport("user32")] internal static extern nint SetWinEventHook(uint first,uint last,nint module,EventProc fn,uint pid,uint tid,uint flags);
-    [DllImport("user32")] internal static extern bool UnhookWinEvent(nint hook);
+    [DllImport("user32",SetLastError=true)] internal static extern nint SetWinEventHook(uint first,uint last,nint module,EventProc fn,uint pid,uint tid,uint flags);
+    [DllImport("user32",SetLastError=true)] internal static extern bool UnhookWinEvent(nint hook);
     [DllImport("user32")] internal static extern bool GetWindowRect(nint h,out Rect r);
     [DllImport("user32")] internal static extern nint WindowFromPoint(Point p);
     [DllImport("user32")] internal static extern bool GetCursorPos(out Point pt);
@@ -119,7 +120,7 @@ static class Desktop
     [DllImport("user32")] internal static extern void PostQuitMessage(int code);
     [DllImport("user32")] static extern bool EnumChildWindows(nint h,Visit fn,nint p);
     [DllImport("user32")] static extern bool EnumWindows(Visit fn,nint p);
-    [DllImport("user32")] internal static extern int GetWindowThreadProcessId(nint h,out int pid);
+    [DllImport("user32",SetLastError=true)] internal static extern int GetWindowThreadProcessId(nint h,out int pid);
     [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetWindowTextW(nint h,StringBuilder name,int n);
     [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetClassNameW(nint h,StringBuilder name,int n);
     [DllImport("user32")] internal static extern bool SystemParametersInfoW(int action,int a,out int enabled,int flags);
@@ -205,6 +206,12 @@ static class Desktop
                 return Valid(w)&&(activate??SetForegroundWindow)(w.Handle)?WinSwitch.Activate:WinSwitch.None;
             default:return WinSwitch.None;
         }
+    }
+    // A verified gesture has already decided to minimize, not toggle again.
+    // Never let an independent minimize between decision and request restore it.
+    internal static WinSwitch MinimizeTask(WindowInfo target,TaskForegroundStamp before,bool withoutActivation=false){
+        if(!Valid(target)||!before.Matches(target))return WinSwitch.None;
+        return ShowWindowAsync(target.Handle,withoutActivation?7:6)?WinSwitch.Minimize:WinSwitch.None;
     }
     internal static bool RunningWithoutWindow(Pin app){
         // Explorer is also the shell. Its process alone does not represent a folder window.

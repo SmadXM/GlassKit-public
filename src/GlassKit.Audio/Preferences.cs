@@ -28,12 +28,10 @@ sealed record Preferences
     static readonly string FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GlassKit", "modules", "audio", "settings.json");
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static string Command => $"\"{Environment.ProcessPath}\" --background";
-    public static bool AutoStart => string.Equals(Registry.GetValue(@"HKEY_CURRENT_USER\" + RunKey, "GlassAudio", null) as string, Command, StringComparison.OrdinalIgnoreCase);
+    public static bool AutoStart => StartupRegistration.Owned("Audio",Command);
     public static void Register(bool on)
     {
-        using var key = Registry.CurrentUser.CreateSubKey(RunKey);
-        if (on) key.SetValue("GlassAudio", Command);
-        else if (AutoStart) key.DeleteValue("GlassAudio", false);
+        StartupRegistration.Change("Audio",Command,on);
     }
     public static Preferences Load()
     {

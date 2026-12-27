@@ -44,6 +44,7 @@ internal sealed class Windows : IDisposable
     [ComImport,Guid("A5CD92FF-29BE-454C-8D04-D82879FB3F1B"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IDesktop{[PreserveSig]int IsWindowOnCurrentVirtualDesktop(nint h,[MarshalAs(UnmanagedType.Bool)]out bool current);}
     readonly nint desktop;readonly HashSet<nint>? fixtures;readonly IDesktop? vdm;
+    internal bool FixtureOnly=>fixtures!=null&&GetThreadDesktop(GetCurrentThreadId())==desktop;
     internal Windows(HashSet<nint>? isolatedFixtures=null){
         desktop=GetThreadDesktop(GetCurrentThreadId());fixtures=isolatedFixtures;
         if(fixtures==null)try{
@@ -57,35 +58,60 @@ internal sealed class Windows : IDisposable
         return new(m.Device,m.Full.Box,m.Work.Box,(m.Flags&1)!=0);
     }
     internal static List<Screen> Screens(){var l=new List<Screen>();EnumDisplayMonitors(0,0,(h,_,_,_)=>{if(Monitor(h) is {} s)l.Add(s);return true;},0);return l;}
+    internal static Screen? ScreenFor(nint h)=>h==0?Screens().FirstOrDefault(s=>s.Primary):Monitor(MonitorFromWindow(h,2));
+    // Same borderless/exclusive fullscreen test as the normal eligible-window filter.
+    internal static bool FullscreenForOverview(nint hwnd){
+        if(hwnd==0||!IsWindowVisible(hwnd)||!GetWindowRect(hwnd,out var actual)||ScreenFor(hwnd) is not {} monitor)return false;
+        var placement=StartPlacement();if(!GetWindowPlacement(hwnd,ref placement))return false;
+        if(placement.Show is 2 or 6 or 7 or 11)return false;
+        return actual.Box.Near(monitor.Full,3)&&(placement.Show!=3||(GetLong(hwnd,-16).ToInt64()&0x00C00000)==0);
+    }
     internal static Placement StartPlacement()=>new(){Len=(uint)Marshal.SizeOf<Placement>()};
     internal List<Live> List(){
         List<Live> l=[];if(desktop==0||!EnumDesktopWindows(desktop,(h,_)=>{if(Read(h) is {} item)l.Add(item);return true;},0))return [];
         return l.OrderBy(i=>i.App,StringComparer.CurrentCultureIgnoreCase).ThenBy(i=>i.Caption,StringComparer.CurrentCultureIgnoreCase).ToList();
     }
-    internal Live? Read(nint h){
-        if(h==0||fixtures!=null&&!fixtures.Contains(h)||!IsWindowVisible(h)||GetAncestor(h,2)!=h||GetWindow(h,4)!=0||IsHungAppWindow(h))return null;
-        uint tid=GetWindowThreadProcessId(h,out var pid);if(tid==0||fixtures!=null&&GetThreadDesktop(tid)!=desktop)return null;
+    internal Live? Read(nint h)=>ReadCore(h,out _);
+    // Diagnostic entry is restricted to the same explicitly owned private fixture HWNDs.
+    internal Live? ReadForFixture(nint h,out string reason)
+    {
+        if(!FixtureOnly||fixtures==null||!fixtures.Contains(h))throw new InvalidOperationException("Not an allowlisted private HWND.");
+        return ReadCore(h,out reason);
+    }
+    Live? ReadCore(nint h,out string reason){
+        reason="null-or-not-fixture-allowlisted";if(h==0||fixtures!=null&&!fixtures.Contains(h))return null;
+        reason="not-visible";if(!IsWindowVisible(h))return null;
+        reason="not-top-level-root";if(GetAncestor(h,2)!=h)return null;
+        reason="owned-window";if(GetWindow(h,4)!=0)return null;
+        reason="hung";if(IsHungAppWindow(h))return null;
+        uint tid=GetWindowThreadProcessId(h,out var pid);reason="missing-thread";if(tid==0)return null;
+        reason="not-fixture-thread-desktop";if(fixtures!=null&&GetThreadDesktop(tid)!=desktop)return null;
         if(fixtures==null){
-            if(pid==Environment.ProcessId||h==GetShellWindow()||vdm==null)return null;
-            if(DwmGetWindowAttribute(h,14,out var cloaked,4)!=0||cloaked!=0)return null;
-            if(vdm.IsWindowOnCurrentVirtualDesktop(h,out bool current)<0||!current)return null;
+            reason="self-shell-or-virtual-desktop-api-unavailable";if(pid==Environment.ProcessId||h==GetShellWindow()||vdm==null)return null;
+            reason="cloaked-or-dwm-unavailable";if(DwmGetWindowAttribute(h,14,out var cloaked,4)!=0||cloaked!=0)return null;
+            reason="not-current-virtual-desktop";if(vdm.IsWindowOnCurrentVirtualDesktop(h,out bool current)<0||!current)return null;
         }
         long style=GetLong(h,-16).ToInt64(),ex=GetLong(h,-20).ToInt64();
-        if((style&0x40000000)!=0||(ex&(0x80|0x08000000))!=0)return null;
-        var cls=new StringBuilder(160);if(GetClassNameW(h,cls,cls.Capacity)==0)return null;
-        string cname=cls.ToString();if(cname is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "Progman" or "WorkerW" or "Windows.UI.Core.CoreWindow" or "#32768")return null;
-        var p=StartPlacement();if(!GetWindowPlacement(h,ref p)||!GetWindowRect(h,out var actual)||Monitor(MonitorFromWindow(h,2)) is not {} mon||!p.Normal.Box.Valid)return null;
+        reason="child-tool-or-noactivate-window";if((style&0x40000000)!=0||(ex&(0x80|0x08000000))!=0)return null;
+        var cls=new StringBuilder(160);reason="class-unavailable";if(GetClassNameW(h,cls,cls.Capacity)==0)return null;
+        string cname=cls.ToString();reason="system-window-class";if(cname is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "Progman" or "WorkerW" or "Windows.UI.Core.CoreWindow" or "#32768")return null;
+        var p=StartPlacement();reason="window-placement-unavailable";if(!GetWindowPlacement(h,ref p))return null;
+        reason="window-rect-unavailable";if(!GetWindowRect(h,out var actual))return null;
+        reason="monitor-unavailable";if(Monitor(MonitorFromWindow(h,2)) is not {} mon)return null;
+        reason="normal-rect-invalid";if(!p.Normal.Box.Valid)return null;
         int state=p.Show switch{2 or 6 or 7 or 11=>2,3=>3,_=>1};
-        if(state!=2&&actual.Box.Near(mon.Full,3)&&(state!=3||(style&0x00C00000)==0))return null;
-        var caption=new StringBuilder(257);if(GetWindowTextW(h,caption,caption.Capacity)<=0)return null;
-        nint proc=OpenProcess(0x1000,false,pid);if(proc==0)return null;
+        reason="fullscreen";if(state!=2&&actual.Box.Near(mon.Full,3)&&(state!=3||(style&0x00C00000)==0))return null;
+        var caption=new StringBuilder(257);reason="caption-unavailable";if(GetWindowTextW(h,caption,caption.Capacity)<=0)return null;
+        nint proc=OpenProcess(0x1000,false,pid);reason="process-unavailable";if(proc==0)return null;
         try{
-            int n=1024;var image=new StringBuilder(n);if(!QueryFullProcessImageNameW(proc,0,image,ref n)||!GetProcessTimes(proc,out long start,out _,out _,out _))return null;
-            string key=image.ToString(),app=Path.GetFileName(key);if(app.Length==0 || fixtures==null && (app.StartsWith("GlassKit.",StringComparison.OrdinalIgnoreCase)||app.ToLowerInvariant() is "shellexperiencehost.exe" or "startmenuexperiencehost.exe" or "searchhost.exe" or "textinputhost.exe" or "widgets.exe"))return null;
+            int n=1024;var image=new StringBuilder(n);reason="process-image-unavailable";if(!QueryFullProcessImageNameW(proc,0,image,ref n))return null;
+            reason="process-start-unavailable";if(!GetProcessTimes(proc,out long start,out _,out _,out _))return null;
+            string key=image.ToString(),app=Path.GetFileName(key);reason="empty-image-or-system-surface";if(app.Length==0 || fixtures==null && (app.StartsWith("GlassKit.",StringComparison.OrdinalIgnoreCase)||app.ToLowerInvariant() is "shellexperiencehost.exe" or "startmenuexperiencehost.exe" or "searchhost.exe" or "textinputhost.exe" or "widgets.exe"))return null;
             var native=p.Normal.Box.Offset(mon.Work.L-mon.Full.L,mon.Work.T-mon.Full.T);
-            if(!native.Valid)return null;
+            reason="mapped-normal-rect-invalid";if(!native.Valid)return null;
             // A shared host without a per-window application ID is not a reliable grouping key.
             if(app.Equals("ApplicationFrameHost.exe",StringComparison.OrdinalIgnoreCase))key+="|"+h.ToInt64();
+            reason="eligible";
             return new(h,pid,tid,start,key,app,caption.ToString(),cname,(long)GetPropW(h,Marker),new(mon.Device,mon.Work,native,state,state==2&&(p.Flags&2)!=0));
         }finally{CloseHandle(proc);}
     }

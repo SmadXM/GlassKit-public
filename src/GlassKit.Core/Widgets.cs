@@ -30,6 +30,12 @@ public record WidgetOptions
         }catch(Exception){}
         return new();
     }
+    public WidgetOptions Save(string root,WidgetOptions original)=>SettingsTransaction.Update(FileName(root),original,this,Read);
+    static WidgetOptions Read(string text){
+        var o=JsonSerializer.Deserialize<WidgetOptions>(text);
+        if(o is not {Version:1,Order:not null,Hidden:not null,Wide:not null})throw new InvalidDataException("Invalid widget settings.");
+        return o with{Order=o.Order.Intersect(Keys).Union(Keys).ToArray()};
+    }
     public void Save(string root){
         Directory.CreateDirectory(root);
         var file=FileName(root);

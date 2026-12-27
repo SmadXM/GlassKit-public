@@ -19,6 +19,7 @@ public sealed class GlassSlider : RangeBase
     }
 
     public bool Capsule { get; set; }
+    public bool OpticalCapsule { get; set; }
 
     protected override AutomationPeer OnCreateAutomationPeer() => new RangeBaseAutomationPeer(this);
     protected override void OnValueChanged(double oldValue, double newValue)
@@ -34,6 +35,18 @@ public sealed class GlassSlider : RangeBase
         dc.DrawRectangle(Brushes.Transparent, null, new Rect(RenderSize));
         dc.PushOpacity(IsEnabled ? 1 : .45);
         if(Capsule){
+            if(OpticalCapsule&&!SystemParameters.HighContrast){
+                // The compact optical rail is rounded on both ends at every value;
+                // a physical handle communicates a real draggable slider.
+                var track=new Rect(2,y-9,Math.Max(1,ActualWidth-4),18);
+                double handleX=9+(Math.Max(0,ActualWidth-18))*Math.Clamp((Value-Minimum)/Math.Max(.001,Maximum-Minimum),0,1);
+                dc.DrawRoundedRectangle(Background,null,track,9,9);
+                if(handleX>9)dc.DrawRoundedRectangle(Foreground,null,new Rect(2,y-9,Math.Max(1,handleX+7-2),18),9,9);
+                double thumb=IsMouseCaptured?5.5:IsMouseOver?7:6;
+                dc.DrawEllipse(Brushes.White,new Pen(Foreground,.6),new Point(handleX,y),thumb,thumb);
+                if(IsKeyboardFocused)dc.DrawRoundedRectangle(null,new Pen(Foreground,1.5),new Rect(0,y-12,ActualWidth,24),12,12);
+                dc.Pop();return;
+            }
             var bounds=new Rect(1,y-12,Math.Max(1,ActualWidth-2),24);
             var clip=new RectangleGeometry(bounds,12,12);
             dc.DrawGeometry(Background,null,clip);
@@ -66,7 +79,7 @@ public sealed class GlassSlider : RangeBase
     }
 
     private void Seek(MouseEventArgs e) => Value = Math.Round(Minimum + (Maximum-Minimum) *
-        Math.Clamp(Capsule?(e.GetPosition(this).X-1)/Math.Max(1,ActualWidth-2):(e.GetPosition(this).X-9)/Math.Max(1,ActualWidth-18), 0, 1));
+        Math.Clamp(Capsule&&(!OpticalCapsule||SystemParameters.HighContrast)?(e.GetPosition(this).X-1)/Math.Max(1,ActualWidth-2):(e.GetPosition(this).X-9)/Math.Max(1,ActualWidth-18), 0, 1));
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         Focus(); CaptureMouse(); Seek(e); InvalidateVisual(); e.Handled = true;

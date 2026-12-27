@@ -26,22 +26,24 @@ record Options
     }
     static string FileName=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"GlassKit","modules","dock","settings.json");
     public static Options Load(){
-        try{
-            using var json=JsonDocument.Parse(File.ReadAllBytes(FileName));
+        try{return Read(File.ReadAllText(FileName));}catch(Exception){return new();}
+    }
+    internal static Options Read(string text){
+            using var json=JsonDocument.Parse(text);
             var p=json.RootElement.Deserialize<Options>()!;
             // Existing profiles used an unconditional appbar. New profiles start floating.
-            bool legacy=!json.RootElement.TryGetProperty("Bar",out var bar)||!bar.TryGetProperty("ReserveSpace",out _);
-            if(p.RunningOrder!=null&&p.Bar is {Margin:>=14 and <=24}&&p.Size is >=48 and <=84 && p.Icon is >=26 and <=48 && p.Offset is >=10 and <=60 &&
+            if(json.RootElement.ValueKind!=JsonValueKind.Object||p==null||p.Bar==null)throw new InvalidDataException("Недопустимый профиль Glass Dock.");
+            bool legacy=!json.RootElement.TryGetProperty("Bar",out var bar)||bar.ValueKind!=JsonValueKind.Object||!bar.TryGetProperty("ReserveSpace",out _);
+            if(p!=null&&p.Pins!=null&&p.RunningOrder!=null&&p.Bar is {Margin:>=14 and <=24}&&p.Size is >=48 and <=84 && p.Icon is >=26 and <=48 && p.Offset is >=10 and <=60 &&
                 p.Delay is >=100 and <=1500 && p.Motion is >=0 and <=120 && p.Excluded!=null &&
-                p.Pins.All(i=>!string.IsNullOrEmpty(i.Key)&&i.Name!=null&&i.Launch!=null)&&
+                p.Pins.All(i=>i!=null&&!string.IsNullOrEmpty(i.Key)&&i.Name!=null&&i.Launch!=null)&&
                 p.Pins.Select(i=>i.Key).Distinct(StringComparer.OrdinalIgnoreCase).Count()==p.Pins.Length){
                 // Upgrade the old geometry without dropping pins or exclusions.
                 return p with{Size=p.Size>60?52:p.Size,Icon=p.Icon>36?30:p.Icon,Offset=10,
                     Motion=p.Motion==0?0:100,Bar=p.Bar with{ReserveSpace=legacy||p.Bar.ReserveSpace,Intensity=Math.Clamp(p.Bar.Intensity,0,2),
                         CenterPinHotkey=p.Bar.CenterPinHotkey is >=0 and <=3?p.Bar.CenterPinHotkey:0,Corners=p.Bar.Corners?.Checked()}};
             }
-        }catch(Exception){}
-        return new();
+        throw new InvalidDataException("Недопустимый профиль Glass Dock.");
     }
     public static void OfferImport(){
         if(File.Exists(FileName))return;
@@ -62,14 +64,10 @@ record Options
                     "Glass Dock",System.Windows.MessageBoxButton.YesNo,System.Windows.MessageBoxImage.Question)==System.Windows.MessageBoxResult.Yes)
                     value=value with{Pins=pins.ToArray()};
             }
-            value.Save();
+            value.Save(new Options());
         }catch(Exception e) when(e is IOException or UnauthorizedAccessException){}
     }
-    public void Save(){
-        Directory.CreateDirectory(Path.GetDirectoryName(FileName)!);
-        File.WriteAllText(FileName+".tmp",JsonSerializer.Serialize(this));
-        File.Move(FileName+".tmp",FileName,true);
-    }
+    public Options Save(Options original)=>SettingsTransaction.Update(FileName,original,this,Read);
 }
 
 abstract class Surface : Panel, IDisposable
@@ -127,10 +125,17 @@ static class Program
         if(args is ["--review-launcher-icons",var iconReview])return Search.LauncherWindow.ReviewIcons(iconReview);
         if(args is ["--review-launcher-visual",var visualReview])return Search.LauncherWindow.ReviewSearchVisual(visualReview);
         if(args is ["--review-launcher-composition",var launcherComposition])return Search.LauncherWindow.ReviewSearchComposition(launcherComposition);
+        if(args is ["--review-pin-order",var pins])return Settings.ReviewPinOrder(pins);
         if(args is ["--review-dock-interaction",var interaction])return DockInteractionFixture.Run(interaction);
         if(args is ["--review-dock-polish",var polish])return DockPolishFixture.Run(polish);
+        if(args is ["--review-audio-badge-invalidation",var badgeReview])return AudioBadgeInvalidationFixture.Run(badgeReview);
         if(args is ["--review-dock-clicks",var clicks])return LiveClickRegressionFixture.Run(clicks);
         if(args is ["--review-mac-shell",var shell])return MacMenuBar.Review(shell);
+        if(args is ["--review-mac-policy",var policy])return MacModePolicyFixture.Run(policy);
+        if(args is ["--review-mac-status-dispatch",var statusDispatch])return MacStatusDispatchFixture.Run(statusDispatch);
+        if(args is ["--review-guard-protocol",var guardFixture])return GuardProtocolFixture.Run(guardFixture);
+        if(args is ["--review-guard-child-exit"])return 23;
+        if(args is ["--review-guard-child-delay"]){Thread.Sleep(900);return 23;}
         if(args is ["--review-corners",var corners])return Dock.ReviewCorners(corners);
         if(args is ["--review-repeat-probe",var marker,var release])return RepeatProbe(marker,release);
         if(args is ["--review-repeat",var probe])return ReviewRepeat(probe);
@@ -142,15 +147,25 @@ static class Program
         if(args is ["--restore"])return Recovery.Emergency()?0:1;
         if(args is ["--guard",var owner,var key,var height]){
             try{return Recovery.Watch(int.Parse(owner),key,int.Parse(height));}
-            catch(Exception){return 9;}
+            catch(Exception e){Recovery.GuardError(e);return 9;}
         }
         using var single=new Mutex(true,@"Local\GlassKit.Dock.1",out bool first);
         if(!first)return 0;
-        if(!Recovery.Emergency())return 2;
+        Recovery.StartDiagnostics();
+        Recovery.ParentStage("dock.initial-restore");
+        if(!Recovery.Emergency()){Recovery.ParentStage("dock.initial-restore.failed");return 2;}
         Options.OfferImport();
+        Recovery.ParentStage("dock.construct");
         using var dock=new Dock();
-        try{dock.Start();}catch(IOException){Recovery.Emergency();return 3;}
+        try{
+            Recovery.ParentStage("dock.start");dock.Start();Recovery.ParentStage("dock.start.complete");
+        }catch(Exception e) when(e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception){
+            Recovery.ParentError("dock.start.failed",e);
+            Recovery.ParentStage("dock.start.restore",$"confirmed={Recovery.Emergency()}");
+            return 3;
+        }
         using var control=dock.Listen();
+        Recovery.ParentStage("dock.control.ready");
         return dock.Run(hidden:true,hosted:true);
     }
     // Only the known local apphost is launched and it takes the probe branch
@@ -215,9 +230,11 @@ static class Program
             narrow.Items.Select(c=>c.Id).SequenceEqual(new[]{2,6,5,3,9})&&narrow.Width==267&&
             wide.Items.Zip(wide.Items.Skip(1)).All(pair=>pair.First.Bounds.X+pair.First.Bounds.W==pair.Second.Bounds.X)&&
             wide.Items[0].Bounds.X==10&&wide.Items[^1].Bounds.X+wide.Items[^1].Bounds.W==wide.Width-10;
-        foreach(int limit in new[]{74,100,143,180,228,266,267,400}){
+        foreach(int limit in new[]{74,100,124,134,135,142,143,180,228,266,267,400}){
             var (items,width,more)=Dock.PlanTray(plan,limit,52);
-            tray&=width<=limit&&items.Last().Id==9&&
+            tray&=width<=limit&&items.Length>0&&items.Any(c=>c.Id==8)==(more.Length>0)&&
+                (limit>=135?items.Last().Id==9:items.Length==1&&items[0].Id==8&&more.Any(c=>c.Id==9))&&
+                items.All(c=>c.Enabled&&c.Role==Role.Button&&c.Bounds.W>=32&&c.Bounds.X>=0&&c.Bounds.X+c.Bounds.W<=width)&&
                 items.Concat(more).Where(c=>c.Id!=8).Select(c=>c.Id).Order().SequenceEqual(new[]{2,3,5,6,9})&&
                 items.Zip(items.Skip(1)).All(pair=>pair.First.Bounds.X+pair.First.Bounds.W==pair.Second.Bounds.X);
         }

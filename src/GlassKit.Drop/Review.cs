@@ -135,6 +135,44 @@ internal static class Review
             Check(w.HoverEffect(incoming,DragDropEffects.Copy)==DragDropEffects.None&&w.HoverEffect(Files(folder),DragDropEffects.Move)==DragDropEffects.None&&
                 w.HoverEffect(new DataObject(DataFormats.UnicodeText,a),DragDropEffects.Copy)==DragDropEffects.None&&w.HoverEffect(Files(folder),DragDropEffects.Copy)==DragDropEffects.Copy,
                 "expanded panel only advertises copy for a genuinely addable local item");
+            // Stationary repeated hover should use one metadata observation. Actual
+            // reception must still revalidate if the file disappears after hover.
+            var transient=Path.Combine(material,"HoverProbe.tmp");File.WriteAllText(transient,"probe");
+            var probeData=Files(transient);
+            try{
+                Check(w.HoverEffect(probeData,DragDropEffects.Copy)==DragDropEffects.Copy,"first safe candidate hover");
+                File.Delete(transient);
+                Check(w.HoverEffect(probeData,DragDropEffects.Copy)==DragDropEffects.Copy,"repeated hover uses drag-scoped cached eligibility");
+                Check(w.Receive(probeData,DragDropEffects.Copy)==DragDropEffects.None&&!w.Model.Items.Any(x=>Shelf.Match.Equals(x.Path,transient)),
+                    "fresh drop validation refuses missing file despite cached hover");
+            }finally{if(File.Exists(transient))File.Delete(transient);}            // Exercise the nonblocking production path without a WPF demo shortcut.
+            using(var gate=new ManualResetEventSlim())
+            using(var entered=new ManualResetEventSlim())
+            using(var finished=new ManualResetEventSlim()){
+                int observations=0;
+                using var probe=new IncomingCheck(finished.Set,_=>true,p=>{Interlocked.Increment(ref observations);entered.Set();gate.Wait();return Shelf.Status(p);});
+                var batch=new IncomingBatch([a],1,[]);
+                try{
+                    var clock=System.Diagnostics.Stopwatch.StartNew();
+                    Check(!probe.Hover(batch)&&clock.ElapsedMilliseconds<120&&entered.Wait(1500),"slow filesystem is off the hover caller thread");
+                    clock.Restart();
+                    for(int i=0;i<60;i++)probe.Hover(batch);
+                    Check(observations==1&&clock.ElapsedMilliseconds<120,"60 repeated hover events use one in-flight metadata call");
+                    clock.Restart();
+                    Check(probe.Drop(batch)==null&&clock.ElapsedMilliseconds<500,"slow pending probe causes bounded fail-closed drop");
+                }finally{gate.Set();finished.Wait(2000);}
+                Check(probe.Drop(batch)?.SequenceEqual([a])==true&&observations==2,"later explicit drop freshly validates once; no delayed acceptance");
+            }
+            // Synthetic local symlink only; it targets our own fixture directory.
+            var link=Path.Combine(root,"reparse-link");bool madeLink=false;
+            try{
+                try{Directory.CreateSymbolicLink(link,material);madeLink=true;}catch(Exception e) when(e is IOException or UnauthorizedAccessException or PlatformNotSupportedException){checks.Add("SKIP OS refused fixture symlink");}
+                if(madeLink){
+                    var linked=Files(Path.Combine(link,Path.GetFileName(a)));
+                    Check(w.HoverEffect(linked,DragDropEffects.Copy)==DragDropEffects.None&&w.Receive(linked,DragDropEffects.Copy)==DragDropEffects.None&&File.ReadAllText(a)=="one",
+                        "hover and fresh actual drop reject a reparse ancestor; fixture target intact");
+                }
+            }finally{if(madeLink)Directory.Delete(link);}
             for(int i=2;i<Shelf.Limit;i++)w.Model.Items.Add(new Entry(Path.Combine(root,"synthetic-capacity-"+i)));
             Check(w.HoverEffect(Files(folder),DragDropEffects.Copy)==DragDropEffects.None,"expanded panel refuses incoming hover at link capacity");
             w.Model.Items.RemoveRange(2,Shelf.Limit-2);
@@ -152,6 +190,20 @@ internal static class Review
             scroll.RaiseEvent(wheel);view.UpdateLayout();
             w.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background,new Action(()=>view.UpdateLayout()));
             Check(wheel.Handled&&scroll.VerticalOffset>before,"routed mouse wheel scrolls actual list viewport");
+            var preserved=(ListBoxItem)longList.Items[2];var selected=(ListBoxItem)longList.Items[^1];
+            selected.IsSelected=true;var scrolled=scroll.VerticalOffset;
+            w.Refresh();SizeView();
+            Check(ReferenceEquals(preserved,longList.Items[2])&&ReferenceEquals(selected,longList.Items[^1])&&selected.IsSelected,
+                "unchanged refresh retains row identity and selection");
+            Check(Math.Abs(scroll.VerticalOffset-scrolled)<.5,"unchanged refresh retains wheel scroll position");
+            w.Model.Pin([extra[0]]);w.Refresh();SizeView();
+            Check(ReferenceEquals(preserved,longList.Items[2])&&selected.IsSelected&&Math.Abs(scroll.VerticalOffset-scrolled)<.5,
+                "pin state refresh does not rebuild or reposition list");
+            double wheelStart=scroll.VerticalOffset;
+            var highResolution=new MouseWheelEventArgs(Mouse.PrimaryDevice,Environment.TickCount,-30){RoutedEvent=Mouse.PreviewMouseWheelEvent};
+            scroll.RaiseEvent(highResolution);Pump(180);SizeView();
+            Check(highResolution.Handled&&scroll.VerticalOffset>wheelStart&&scroll.VerticalOffset-wheelStart<90,
+                "quarter wheel detent advances compact shelf by a bounded partial pixel step");
             EdgeScene(w,Path.Combine(dir,"Drop-Line-Scroll-Pearl.png"),false,true);
             ((ListBoxItem)longList.Items[^1]).IsSelected=true;var picked=w.SelectedPayload(longList);
             Check(picked!=null&&Shelf.Paths(picked).SequenceEqual([extra[^1]])&&File.ReadAllText(extra[^1])=="fixture","selected item from long shelf produces copy-only CF_HDROP; origin intact");

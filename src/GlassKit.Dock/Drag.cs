@@ -13,8 +13,8 @@ sealed partial class Dock
             ResetWave();LayoutWave(false);
         }
         if(GetAsyncKeyState(27)<0)cancelDrag=true;
-        dragX=Math.Clamp(x,FirstTile-8,Width-Config.Icon/2f);
-        dragY=Math.Clamp(y,Config.Icon/2f-(PaddingPixels>0?24:0),Height-Config.Icon/2f);
+        dragX=Math.Clamp(x,FirstTile-8,Width-layoutIcon/2f);
+        dragY=Math.Clamp(y,layoutIcon/2f-(PaddingPixels>0?24:0),Height-layoutIcon/2f);
         int pins=split<0?slots.Length:split;
         float divider=FirstTile+pins*pitch+(pins==0?10:7);
         // Hysteresis prevents flipping groups when the pointer rests on the separator.

@@ -9,6 +9,7 @@ record Package(Manifest Info,byte[] ManifestBytes,Dictionary<string,byte[]> Byte
 
 static class Packages
 {
+    internal static bool SupportsMinimumHub(string? required)=>Version.TryParse(required,out var min)&&min<=typeof(Packages).Assembly.GetName().Version;
     static string location=Path.Combine(SharedLook.Root,"Hub","location.txt");
     public static string Root=>File.Exists(location)?File.ReadAllText(location):Path.Combine(SharedLook.Root,"Managed");
     public static void Choose(){
@@ -42,8 +43,8 @@ static class Packages
         Folder(info.Id,info.Version);
         string name="GlassKit."+info.Id;
         if(info.Architecture!="x64"||info.Runtime!="Microsoft.WindowsDesktop.App 10.0"||info.Entry!=name+".exe"||
-           !Version.TryParse(info.MinimumHub,out var min)||min>new Version(0,5,2))
-            throw new InvalidDataException("Пакет несовместим с GlassKit 0.5.2 x64");
+           !SupportsMinimumHub(info.MinimumHub))
+            throw new InvalidDataException("Пакет несовместим с этой версией GlassKit x64");
         string[] files=[info.Entry,name+".dll",name+".runtimeconfig.json",name+".deps.json","GlassKit.Core.dll",
             "GlassKit.Design.dll","GlassKit.Rendering.Native.dll","GlassKit.Rendering.Interop.dll"];
         // Legacy Dock and Audio use eight payload files. Current Dock also bundles this exact WinRT pair.

@@ -24,7 +24,23 @@ public partial class Kit
     public readonly bool Dark, Motion, Solid, Contrast;
     public readonly Material Finish;
     public readonly Effects Profile;
-    public readonly Brush Text, Secondary, Muted, Accent, Inset, Track, Raised, Edge, Success, Warning, Error, Info;
+    public Brush Text { get; private set; }
+    public Brush Secondary { get; private set; }
+    public Brush Muted { get; private set; }
+    public readonly Brush Accent, Inset, Track, Raised, Edge, Success, Warning, Error, Info;
+    readonly Brush normalText,normalSecondary;
+    public bool LiquidReadingInk {get;private set;}
+    public static uint ReadingSecondaryRgb(bool dark)=>dark?0xE7E4EAu:0x3C3742u;
+    // Explicit, local opt-in by the Center renderer only. Every other Kit
+    // consumer retains its original brushes; mode changes restore references.
+    public void SetLiquidReadingInk(bool requested){
+        bool enabled=requested&&Style==GlassStyle.Liquid&&!Solid&&!Contrast;
+        if(enabled==LiquidReadingInk)return;
+        LiquidReadingInk=enabled;
+        Text=normalText;
+        Secondary=enabled?ColorInk(ReadingSecondaryRgb(Dark)):normalSecondary;
+        Muted=Secondary;
+    }
     public readonly double Transparency;
     public readonly FontFamily Font = new("Segoe UI Variable Text, Segoe UI Variable, Segoe UI");
     public Action<Border>? Backdrop;
@@ -47,7 +63,7 @@ public partial class Kit
         var ink=SurfaceInk.For(Style,!Dark);
         Text=Contrast?SystemColors.WindowTextBrush:ColorInk(ink.Text);
         Secondary=Contrast?Text:ColorInk(ink.Subtle);
-        Muted=Secondary;
+        Muted=Secondary;normalText=Text;normalSecondary=Secondary;
         Accent = Contrast ? SystemColors.HighlightBrush : accent switch {
             AccentMode.Windows => new SolidColorBrush(SystemParameters.WindowGlassColor with { A = 255 }),
             AccentMode.Custom => Ink(custom),

@@ -35,11 +35,13 @@ static class Live
         return new(Language(),now.ToShortTimeString(),now.ToShortDateString(),null);
     }
 }
-record EdgeState(Options Options,Indicators Data,int Width,Control[] Items,int Center,int Bottom);
-sealed class Edge(int kind,Action<int,int> invoke,Action left):Surface
+record EdgeState(Options Options,Indicators Data,int Width,Control[] Items,int Center,int Bottom,nint FlyoutAbove=0);
+sealed class Edge(int kind,Action<int,int,nint> invoke,Action left):Surface
 {
     EdgeState state=null!;
     volatile nint live;
+    readonly TrayFlyoutOrder? flyoutOrder=kind==4?new(Overflow.IsPopup):null;
+    public override void Dispose(){flyoutOrder?.Dispose();base.Dispose();}
     protected override int Height=>Config.Size;
     protected override int Width=>state.Width;
     protected override int SurfaceKind=>kind;
@@ -56,6 +58,7 @@ sealed class Edge(int kind,Action<int,int> invoke,Action left):Surface
         hidden=false;Show(state.Center,state.Bottom,true);
     });
     public void Update(EdgeState? next,bool fade,bool show=true,bool slide=false)=>Ui.BeginInvoke(()=>{
+        flyoutOrder?.Apply(Handle,show?next?.FlyoutAbove??0:0);
         if(next==null){hidden=true;if(Handle!=0)Redraw(fade?8:2);return;}
         bool reset=state==null||state.Options!=next.Options;
         bool move=hidden||reset||!Visible||state!.Width!=next.Width||state.Center!=next.Center||state.Bottom!=next.Bottom;
@@ -65,10 +68,18 @@ sealed class Edge(int kind,Action<int,int> invoke,Action left):Surface
         if(move)Show(next.Center,next.Bottom,slide);else Redraw();
     });
     public void Quit()=>Ui.BeginInvoke(()=>PostQuitMessage(0));
+    protected override void FocusRequested(){
+        if(kind==4&&Focus==8)Redraw(12,GetForegroundWindow());
+    }
+    protected override bool Shortcut(int key){
+        if(kind!=4||Focus!=8||key!=27)return false;
+        Focus=-1;Redraw(13);return true;
+    }
     protected override void Activate(int id){
         if(hidden||Items.FirstOrDefault(c=>c.Id==id) is not {} item)return;
         var b=item.Bounds;
-        invoke(id,state.Center+(int)((b.X+b.W/2-Width/2)*DpiScale));
+        nint keyboardFrom=id==8&&Focus==id&&GetForegroundWindow()==Handle?Handle:0;
+        invoke(id,state.Center+(int)((b.X+b.W/2-Width/2)*DpiScale),keyboardFrom);
     }
     internal static int ReviewOptics(string folder){
         Directory.CreateDirectory(folder);
@@ -80,7 +91,7 @@ sealed class Edge(int kind,Action<int,int> invoke,Action left):Surface
             var (items,traySize)=Dock.TrayGeometry(config.Bar,400,config.Size);
             string tag=$"{material}-{theme}-{effects}-{dpi}";
             void Draw(int kind,int width,Control[] controls,string name){
-                using var edge=new Edge(kind,static (_,_)=>{},static ()=>{});
+                using var edge=new Edge(kind,static (_,_,_)=>{},static ()=>{});
                 edge.Config=config;edge.Items=controls;edge.Light=theme==Theme.Light;
                 edge.Palette=GlassKit.Design.Kit.NativeInk(material,edge.Light,contrast:false);
                 edge.state=new(config,data,width,controls,0,0);
@@ -102,12 +113,21 @@ sealed class Edge(int kind,Action<int,int> invoke,Action left):Surface
             int dpi=96*percent/100;
             var config=new Options{Theme=Theme.Dark,Effects=Effects.Glass,Material=GlassStyle.Liquid,Motion=0,Pins=[]};
             var (items,width,more)=Dock.PlanTray(config.Bar,Dock.TrayLimit(1366,percent/100d,config.Bar.Margin),config.Size);
-            using var edge=new Edge(4,static (_,_)=>{},static ()=>{});
+            using var edge=new Edge(4,static (_,_,_)=>{},static ()=>{});
             edge.Config=config;edge.Items=items;edge.Light=false;
             edge.Palette=GlassKit.Design.Kit.NativeInk(GlassStyle.Liquid,false,contrast:false);
             edge.state=new(config,data,width,items,0,0);
             edge.WriteReviewPng(Path.Combine(folder,$"Native-Dock-Tray-1366-{percent}.png"),dpi);count++;
             if(percent==175)Card.ReviewMoreOptics(folder,more,dpi);
+        }
+        foreach(int limit in new[]{74,100,124,142,143})foreach(var theme in new[]{Theme.Light,Theme.Dark}){
+            var config=new Options{Theme=theme,Effects=Effects.Glass,Material=GlassStyle.Liquid,Motion=0,Pins=[]};
+            var (items,width,_)=Dock.PlanTray(config.Bar,limit,config.Size);
+            using var edge=new Edge(4,static (_,_,_)=>{},static ()=>{});
+            edge.Config=config;edge.Items=items;edge.Light=theme==Theme.Light;
+            edge.Palette=GlassKit.Design.Kit.NativeInk(GlassStyle.Liquid,edge.Light,contrast:false);
+            edge.state=new(config,data,width,items,0,0);
+            edge.WriteReviewPng(Path.Combine(folder,$"Native-Dock-Compact-{limit}-{theme}-168.png"),168);count++;
         }
         foreach(int width in new[]{96,144})foreach(int height in new[]{48,52,60}){
             var controls=Dock.WeatherEdgeControls(width,height,true,true);
@@ -148,7 +168,11 @@ sealed class Edge(int kind,Action<int,int> invoke,Action left):Surface
             narrow.Width-line1.X-line1.W*.5f==wide.Width-line2.X-line2.W*.5f;
     }
     protected override void Paint(ref Canvas c){
-        live=Handle;
+        // First paint supplies the HWND on first creation. Review PNGs have no handle.
+        if(live!=Handle){
+            live=Handle;
+            if(!hidden&&state.FlyoutAbove!=0)flyoutOrder?.Apply(Handle,state.FlyoutAbove);
+        }
         var data=state.Data;
         float mid=Height/2f;
         foreach(var item in Items){
@@ -215,7 +239,9 @@ sealed class Edge(int kind,Action<int,int> invoke,Action left):Surface
                     }
                     break;
                 case 8:
-                    for(int i=-1;i<=1;i++)Dot(ref c,x+i*5,y,1.35f,Ink);
+                    bool combined=Items.Length==1;
+                    if(combined)c.Label(data.Time,new(box.X+2,y-18,box.W-4,23),Ink,Font.CenterCaption);
+                    for(int i=-1;i<=1;i++)Dot(ref c,x+i*5,y+(combined?11:0),1.35f,Ink);
                     break;
                 case 9:
                     var (time,date,markerX,markerY)=ClockLines(box,Config.Bar.Date);

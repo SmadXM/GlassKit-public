@@ -19,7 +19,12 @@ sealed partial class Center
         internal readonly StackPanel Panel=new();
         internal readonly StackPanel ActionHost=new();
         internal TextBlock TodayLabel=null!;
-        internal TextBlock? MonthLabel;
+        internal TextBlock? MonthLabel,YearLabel;
+        internal Button? MonthButton,YearButton;
+        internal Grid? PickerHost;
+        internal StackPanel? DateHost;
+        internal CalendarPickerKind Picker;
+        internal int YearPage;
         internal UniformGrid? Days;
         internal DateTime RenderedMonth,RenderedSelected,RenderedToday,ActionSelected;
         internal string? ActionNote;
@@ -71,23 +76,28 @@ sealed partial class Center
         var ui=new CalendarUi(kit,culture,epoch,collapsed);
         var calendar=culture.DateTimeFormat.Calendar;
         void Select(DateTime day){
+            CloseCalendarPicker(ui,false);
             selected=day;
             month=CalendarMonthStart(calendar,day);
             UpdateCalendar(ui,false,true);
         }
         void Shift(int count,bool year=false){
             if(TryCalendarShift(calendar,month,count,year,out var next)){
+                CloseCalendarPicker(ui,true);
                 month=next;UpdateCalendar(ui,true);
             }
         }
-        ui.TodayLabel=kit.Label("",24,null,600);
+        ui.TodayLabel=kit.Label("",MacMode?19:22,null,600);
         var title=kit.Button("Сегодня",()=>Select(DateTime.Today),"Icon",36,ui.TodayLabel);
         title.HorizontalContentAlignment=HorizontalAlignment.Left;title.Padding=new(0);title.ToolTip=kit.Tip("Вернуться к сегодняшней дате");
         ui.Panel.Children.Add(Row((0,title),(32,IconButton(collapsed?"Развернуть календарь":"Свернуть календарь",
             collapsed?"\uE70D":"\uE70E",()=>{collapsed=!collapsed;DrawInbox();},13))));
         if(!collapsed){
-            ui.Panel.Children.Add(Gap(8));ui.MonthLabel=kit.Label("",15,kit.Text,550);
-            ui.Panel.Children.Add(Row((0,ui.MonthLabel),
+            ui.Panel.Children.Add(Gap(8));ui.MonthLabel=kit.Label("",15,kit.Text,550);ui.YearLabel=kit.Label("",15,kit.Text,550);
+            ui.MonthButton=CalendarPickerHeader(ui,CalendarPickerKind.Month,ui.MonthLabel);
+            ui.YearButton=CalendarPickerHeader(ui,CalendarPickerKind.Year,ui.YearLabel);
+            var legend=Row((-1,ui.MonthButton),(-1,ui.YearButton),(0,Gap(1)));
+            ui.Panel.Children.Add(Row((0,legend),
                 (29,IconButton("Предыдущий год","\uE892",()=>Shift(-1,true),13)),
                 (29,IconButton("Предыдущий месяц","\uE76B",()=>Shift(-1),12)),
                 (29,IconButton("Следующий месяц","\uE76C",()=>Shift(1),12)),
@@ -98,14 +108,19 @@ sealed partial class Center
                 var label=kit.Label(name,11,kit.Muted,550);label.TextAlignment=TextAlignment.Center;
                 weekdays.Children.Add(label);
             }
-            ui.Panel.Children.Add(weekdays);
+            var content=new Grid{Height=199,ClipToBounds=true};
+            ui.DateHost=Stack(weekdays);
+            ui.PickerHost=new Grid{Visibility=Visibility.Collapsed};
+            KeyboardNavigation.SetDirectionalNavigation(ui.PickerHost,KeyboardNavigationMode.Contained);
+            content.Children.Add(ui.DateHost);content.Children.Add(ui.PickerHost);
+            ui.Panel.Children.Add(content);
             // Six weeks for every month: no height bounce or reflow of notices.
             ui.Days=new UniformGrid{Columns=7,Rows=6,Height=174,ClipToBounds=true};
             // Clip only the travelling day grid; weekday row, navigation and
             // parent shelf never move. Keep all six weeks at a stable height.
             ui.Days.RenderTransform=new TranslateTransform();
             var dayViewport=new Grid{Height=174,ClipToBounds=true};
-            dayViewport.Children.Add(ui.Days);ui.Panel.Children.Add(dayViewport);
+            dayViewport.Children.Add(ui.Days);ui.DateHost.Children.Add(dayViewport);
             ui.Panel.PreviewMouseWheel+=(_,e)=>{
                 if(e.Delta==0)return;
                 e.Handled=true;int count=CalendarWheelStep(ref ui.WheelRemainder,e.Delta);
@@ -123,7 +138,10 @@ sealed partial class Center
             bool changedMonth=ui.RenderedMonth!=month;
             double direction=month>ui.RenderedMonth?1:-1;
             var focused=grid.IsKeyboardFocusWithin&&Keyboard.FocusedElement is Button prior&&prior.Tag is DateTime date?date:(DateTime?)null;
-            ui.MonthLabel!.Text=Capital(month.ToString("Y",culture),culture);
+            ui.MonthLabel!.Text=Capital(month.ToString("MMMM",culture),culture);
+            ui.YearLabel!.Text=calendar.GetYear(month).ToString(culture);
+            UpdateCalendarPickerHeader(ui.MonthButton!,CalendarPickerKind.Month,ui.MonthLabel.Text);
+            UpdateCalendarPickerHeader(ui.YearButton!,CalendarPickerKind.Year,ui.YearLabel.Text);
             int offset=((int)month.DayOfWeek-(int)format.FirstDayOfWeek+7)%7;
             grid.BeginAnimation(OpacityProperty,null);grid.Opacity=1;
             var slide=(TranslateTransform)grid.RenderTransform;
@@ -136,12 +154,12 @@ sealed partial class Center
                 if(day<calendar.MinSupportedDateTime||day>calendar.MaxSupportedDateTime){grid.Children.Add(Gap(29));continue;}
                 bool now=day==today,chosen=day==selected,same=calendar.GetMonth(day)==calendar.GetMonth(month)&&
                     calendar.GetYear(day)==calendar.GetYear(month)&&calendar.GetEra(day)==calendar.GetEra(month);
-                var active=SystemParameters.HighContrast?SystemColors.HighlightTextBrush:kit.Dark?Brushes.Black:Brushes.White;
+                var active=PanelActiveGlyph;
                 var text=kit.Label(calendar.GetDayOfMonth(day).ToString(culture),13,now?active:same?kit.Text:kit.Muted,now||chosen?650:400);
                 text.TextAlignment=TextAlignment.Center;
                 var mark=new Border{Width=27,Height=27,CornerRadius=new(14),Child=text,
-                    Background=now?(SystemParameters.HighContrast?SystemColors.HighlightBrush:kit.Accent):chosen?kit.Selection:Brushes.Transparent,
-                    BorderThickness=new(chosen&&!now?1:0),BorderBrush=kit.Accent};
+                    Background=now?PanelActive:chosen?PanelBadge:Brushes.Transparent,
+                    BorderThickness=new(chosen&&!now?1:0),BorderBrush=PanelLink};
                 var button=kit.Button(day.ToString("D",culture),()=>{
                     selected=day;month=CalendarMonthStart(calendar,day);UpdateCalendar(ui,false,true);
                 },"Icon",29,mark);button.Tag=day;grid.Children.Add(button);

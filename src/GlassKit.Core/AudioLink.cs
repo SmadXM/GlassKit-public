@@ -5,8 +5,16 @@ public record AudioLevel(string Path,int Level,bool Muted,bool Playing,string Ac
 public record MicrophoneControl(string Endpoint,string Name,bool Muted);
 public record AudioState(AudioLevel[] Apps,AudioTarget[] Outputs,AudioLevel? Master=null,bool QuickControls=false,MicrophoneControl? Microphone=null)
 {
-    public const string Pipe="GlassKit.Audio.v1";
-    public AudioLevel? Find(string path)=>Array.Find(Apps,a=>string.Equals(a.Path,path,StringComparison.OrdinalIgnoreCase));
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")] public static string Pipe=>AudioWire.CurrentPipe();
+    public AudioLevel? Find(string path){
+        // The Dock calls this once per visible tile per animation frame when audio badges are enabled.
+        // Preserve Array.Find's ordering/null semantics without a capturing predicate.
+        var apps=Apps;
+        ArgumentNullException.ThrowIfNull(apps,"array");
+        foreach(var app in apps)
+            if(string.Equals(app.Path,path,StringComparison.OrdinalIgnoreCase))return app;
+        return null;
+    }
 }
 
 public record AudioCommand(string Path,string Action,int Value=0,string? Output=null,bool? ExpectedMute=null);

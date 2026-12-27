@@ -9,16 +9,16 @@ sealed partial class Center
     // columns follow user order. Everything else is full-width.
     StackPanel AppendMacHome(StackPanel body,Dictionary<string,UIElement> parts){
         var runs=GroupBlocks(options.Order.Where(parts.ContainsKey));
-        body.Children.Add(Gap(12));
+        body.Children.Add(Gap(6));
         bool Compact(string[] run)=>run[0] is "network" or "bluetooth" or "quiet" or "night";
         Border Plate(UIElement child,bool compact)=>new(){
-            Background=kit.ContentPlate,CornerRadius=new(compact?16:14),
+            Background=PanelPlate,CornerRadius=new(compact?16:14),
             BorderBrush=kit.Edge,BorderThickness=new(kit.Contrast?1:0),
-            Padding=compact?new(8,4,8,4):new(12,9,12,9),Child=child};
+            Padding=compact?new(5,3,5,3):new(10,5,10,5),Child=child};
         UIElement Build(string[] run){
             var stack=Stack();
             for(int i=0;i<run.Length;i++){
-                if(i>0)stack.Children.Add(Gap(4));
+                if(i>0)stack.Children.Add(Gap(2));
                 stack.Children.Add(parts[run[i]]);
             }
             return Plate(stack,Compact(run));
@@ -31,7 +31,7 @@ sealed partial class Center
                 var pair=Row((0,item),(8,Gap(1)),(0,Build(runs[++i])));
                 AutomationProperties.SetName(pair,"Связь и быстрые действия");item=pair;
             }
-            if(!first)body.Children.Add(Gap(8));first=false;
+            if(!first)body.Children.Add(Gap(6));first=false;
             body.Children.Add(item);
         }
         if(parts.Count==0)body.Children.Add(Entry("\uE713","Настроить блоки",Settings));
@@ -86,10 +86,10 @@ sealed partial class Center
         editing=false;detail="";
     }
     StackPanel MacWidgetSection(){
-        bindings.Clear();
-        var panel=Stack(Row((0,kit.Label("Виджеты",18,kit.Text,600)),(-1,
+        bindings.Clear();weatherSlot=null;
+        var panel=Stack(Row((0,kit.Label("Виджеты",16,kit.Text,600)),(-1,
             kit.Button("Настроить виджеты",()=>{RememberControl();editing=true;detail="";StopSampling();DrawWidgets();FocusMacEditorEntry();},"Ghost",36,
-                kit.Label("Изменить",13,kit.Accent,550)))));
+                kit.Label("Изменить",12,PanelTextLink,550)))));
         if(widgetError!="")panel.Children.Add(kit.Label(widgetError,12,kit.Error));
         if(!layout.Enabled)panel.Children.Add(Entry("\uE713","Включить виджеты в Hub",WidgetSettings));
         else AppendWidgetTiles(panel);

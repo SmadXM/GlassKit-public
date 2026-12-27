@@ -66,11 +66,11 @@ sealed partial class Center
         var next=FocusOptions.Load(SharedLook.Root,DateTimeOffset.UtcNow);
         bool changed=next!=focusOptions;focusOptions=next;ArmFocusUi();
         if(!changed)return;
-        if(page=="")Refresh();
+        if(page=="")Refresh("quiet");
         else if(page=="focus"){
             string? name=frame.IsKeyboardFocusWithin&&Keyboard.FocusedElement is DependencyObject old?
                 AutomationProperties.GetName(old):null;
-            Render();FocusControl(name);
+            Refresh();FocusControl(name);
         }
     }
 }

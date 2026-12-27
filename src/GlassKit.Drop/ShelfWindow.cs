@@ -20,23 +20,26 @@ internal sealed class ShelfWindow:Window
     FrameworkElement fullView=null!,compactView=null!;TextBlock compactCount=null!;Border compactShell=null!;
     EdgeLineWindow? line;EdgeMonitor? edgeMonitor;bool showingEdge,hiddenByFullscreen,closed,pillPointer,started,initializing;
     internal Button LineView=>edgeButton;
+    readonly IncomingCheck incoming;IDataObject? dragData,activeIncoming;string[] dragPaths=[];int dragTotal;DragDropEffects activeAllowed;bool? highlighted;
     string note="Перетаскивание добавляет ссылки, а не копии.";bool confirming,compactConfirming,compactClearFailed,dragging;Point? press; nint hwnd;
     [DllImport("dwmapi")] static extern int DwmSetWindowAttribute(nint hwnd,int a,in int v,int size);
 
     internal ShelfWindow(ShelfProfile profile,SharedLook? sample,SharedLook? compositionReviewLook=null,Rect? compositionReviewWork=null)
     {
+        incoming=new(()=>{if(!Dispatcher.HasShutdownStarted)Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(RevisitHover));},profile.UserItem);
         this.profile=profile;demo=sample;this.compositionReviewLook=compositionReviewLook;this.compositionReviewWork=compositionReviewWork;Remember=profile.Load(Model);
         edgePreference=new(Path.Combine(Path.GetDirectoryName(profile.FileName)!,"edge-v1.flag"));Edge.SetEnabled(edgePreference.Load());
+        wheelTimer.Tick+=(_,_)=>WheelFrame();
         edgeTimer=new DispatcherTimer(DispatcherPriority.Background,Dispatcher);edgeTimer.Tick+=(_,_)=>{edgeTimer.Stop();if(Edge.Advance(Environment.TickCount64))Present();ScheduleEdge();};
         Title="Glass Drop";Width=600;Height=515;MinWidth=470;MinHeight=400;WindowStartupLocation=WindowStartupLocation.CenterScreen;UseLayoutRounding=true;
-        AllowDrop=true;PreviewDragOver+=DragOverShelf;PreviewDragEnter+=DragOverShelf;PreviewDragLeave+=(_,_)=>{Highlight(false);EdgeLeave();};PreviewDrop+=HandleDrop;
+        AllowDrop=true;PreviewDragOver+=DragOverShelf;PreviewDragEnter+=DragOverShelf;PreviewDragLeave+=(_,_)=>{LeaveIncoming();EdgeLeave();};PreviewDrop+=HandleDrop;
         MouseEnter+=(_,_)=>EdgeEnter();MouseLeave+=(_,_)=>EdgeLeave();
         PreviewMouseDown+=(_,_)=>Edge.ReleaseKeyboard();
         Deactivated+=(_,_)=>{CancelCompactClear();Edge.ReleaseKeyboard();if(!IsMouseOver&&line?.IsMouseOver!=true)EdgeLeave();};
         SourceInitialized+=(_,_)=>{hwnd=new WindowInteropHelper(this).Handle;HwndSource.FromHwnd(hwnd)?.AddHook(WindowMessage);Draw();SyncMonitor();};
         Loaded+=(_,_)=>{if(Edge.Enabled)PositionEdge();CheckForeground();};
         if(demo==null){SystemEvents.UserPreferenceChanged+=ThemeChanged;SystemEvents.DisplaySettingsChanged+=DisplayChanged;Activated+=(_,_)=>{if(Look!=rendered)Draw();else Refresh();};}
-        Closed+=(_,_)=>{closed=true;edgeTimer.Stop();edgeMonitor?.Dispose();edgeMonitor=null;CloseLine();if(hwnd!=0)HwndSource.FromHwnd(hwnd)?.RemoveHook(WindowMessage);if(demo==null){SystemEvents.UserPreferenceChanged-=ThemeChanged;SystemEvents.DisplaySettingsChanged-=DisplayChanged;}Model.Clear();};
+        Closed+=(_,_)=>{closed=true;StopWheel();incoming.Dispose();dragData=activeIncoming=null;dragPaths=[];edgeTimer.Stop();edgeMonitor?.Dispose();edgeMonitor=null;CloseLine();if(hwnd!=0)HwndSource.FromHwnd(hwnd)?.RemoveHook(WindowMessage);if(demo==null){SystemEvents.UserPreferenceChanged-=ThemeChanged;SystemEvents.DisplaySettingsChanged-=DisplayChanged;}Model.Clear();};
         PreviewKeyDown+=(_,e)=>{if(e.Key is Key.Enter or Key.Space or Key.Tab or Key.Up or Key.Down or Key.Left or Key.Right or Key.Home or Key.End or Key.PageUp or Key.PageDown or Key.Delete or Key.F5){Edge.HoldKeyboard();ScheduleEdge();}
             if(e.Key==Key.Escape&&compactConfirming){CancelCompactClear();e.Handled=true;}
             else if(e.Key==Key.Escape&&confirming){confirming=false;Refresh();e.Handled=true;}
@@ -102,7 +105,7 @@ internal sealed class ShelfWindow:Window
         if(line==null){
             var next=new EdgeLineWindow();line=next;
             next.PreviewDragOver+=DragOverShelf;next.PreviewDragEnter+=DragOverShelf;
-            next.PreviewDragLeave+=(_,_)=>{Highlight(false);EdgeLeave();};next.PreviewDrop+=HandleDrop;
+            next.PreviewDragLeave+=(_,_)=>{LeaveIncoming();EdgeLeave();};next.PreviewDrop+=HandleDrop;
             next.Closed+=(_,_)=>{if(line==next){line=null;if(!closed&&!Dispatcher.HasShutdownStarted)Dispatcher.BeginInvoke(new Action(()=>{if(!closed)Close();}));}};
             next.SourceInitialized+=(_,_)=>HwndSource.FromHwnd(new WindowInteropHelper(next).Handle)?.AddHook(WindowMessage);
         }
@@ -121,7 +124,7 @@ internal sealed class ShelfWindow:Window
     void Present(){
         if(closed)return;
         bool compact=Edge.Enabled&&!Edge.Full;
-        if(!compact||!Edge.Expanded||hiddenByFullscreen)CancelCompactClear();
+        if(!compact||!Edge.Expanded||hiddenByFullscreen){CancelCompactClear();StopWheel();}
         if(compact){
             if(!showingEdge){showingEdge=true;WindowState=WindowState.Normal;MinWidth=0;MinHeight=0;WindowStartupLocation=WindowStartupLocation.Manual;WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;ShowInTaskbar=false;Topmost=true;ShowActivated=false;}
             Content=compactView;Width=EdgeTransition.ShelfWidth;Height=EdgeTransition.ShelfHeight(Model.Items.Count);
@@ -161,7 +164,7 @@ internal sealed class ShelfWindow:Window
     string[] Selection()=>ActiveList?.SelectedItems.Cast<ListBoxItem>().Select(i=>(string)i.Tag).ToArray()??[];
     internal void Draw(){
         if(closed)return;
-        var selected=Selection();var look=Look;rendered=look;
+        StopWheel();var selected=Selection();var look=Look;rendered=look;
         k=new(look.Theme,look.Effects,Material.Hybrid,look.Motion,style:look.Material){ToggleLabels=("включено","выключено")};
         bool glass=false;
         if(hwnd!=0){
@@ -183,7 +186,7 @@ internal sealed class ShelfWindow:Window
         DockPanel.SetDock(header,Dock.Top);panel.Children.Add(header);
         targetTitle=k.Label("",17,k.Text,600);
         target=new Border{CornerRadius=new(15),BorderThickness=new(1),Padding=new(16,12,16,12),Child=Row((32,k.Icon("link",18,k.Text)),(0,Stack(targetTitle,k.Label("Файлы и папки с локального диска",13,k.Text))))};
-        DockPanel.SetDock(target,Dock.Top);panel.Children.Add(target);Highlight(false);
+        DockPanel.SetDock(target,Dock.Top);panel.Children.Add(target);highlighted=null;Highlight(false);
         var foot=new StackPanel{Margin=new(0,8,0,0)};
         pin=k.Button("Закрепить",()=>{Model.Pin(Selection());Changed("Метка закрепления обновлена.");},"Ghost",32);
         remove=k.Button("Убрать с полки",RemoveSelection,"Ghost",32);
@@ -198,7 +201,7 @@ internal sealed class ShelfWindow:Window
         AutomationProperties.SetLiveSetting(hint,System.Windows.Automation.AutomationLiveSetting.Polite);
         foot.Children.Add(hint);DockPanel.SetDock(foot,Dock.Bottom);panel.Children.Add(foot);
         count=k.Label("",13,k.Text,600);count.Margin=new(2,12,0,6);DockPanel.SetDock(count,Dock.Top);panel.Children.Add(count);
-        list=MakeList(false);panel.Children.Add(list);
+        rows.Clear();list=MakeList(false);panel.Children.Add(list);
         compactList=MakeList(true);
         var small=new DockPanel();
         compactCount=k.Label("",12,k.Text,600);
@@ -222,9 +225,11 @@ internal sealed class ShelfWindow:Window
             BorderThickness=new(k.Contrast?1:0),BorderBrush=k.Edge,HorizontalContentAlignment=HorizontalAlignment.Stretch,Padding=new(compact?0:4),MinHeight=25};
         result.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty,ScrollBarVisibility.Disabled);
         result.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty,compact?ScrollBarVisibility.Hidden:ScrollBarVisibility.Auto);
+        ScrollViewer.SetCanContentScroll(result,true);VirtualizingPanel.SetScrollUnit(result,ScrollUnit.Pixel);
+        result.PreviewMouseWheel+=(_,e)=>Wheel(result,e);
         if(!k.Contrast){result.Resources[SystemColors.HighlightBrushKey]=k.Selection;result.Resources[SystemColors.InactiveSelectionHighlightBrushKey]=k.Selection;}
         AutomationProperties.SetName(result,compact?"Компактный список файлов":"Ссылки на файлы и папки");
-        if(!compact)result.SelectionChanged+=(_,_)=>EnableActions();
+        if(!compact)result.SelectionChanged+=(_,_)=>{if(!reconciling)EnableActions();};
         result.PreviewMouseLeftButtonDown+=(_,e)=>{
             var item=ItemsControl.ContainerFromElement(result,e.OriginalSource as DependencyObject) as ListBoxItem;
             press=item!=null?e.GetPosition(result):null;
@@ -232,31 +237,61 @@ internal sealed class ShelfWindow:Window
         };
         result.PreviewMouseLeftButtonUp+=(_,_)=>press=null;result.MouseMove+=StartDrag;return result;
     }
+    readonly DispatcherTimer wheelTimer=new(){Interval=TimeSpan.FromMilliseconds(16)};
+    ScrollViewer? wheelView;double wheelFrom,wheelTo;long wheelStart;
+    void StopWheel(){wheelTimer.Stop();wheelView=null;}
+    static ScrollViewer? ScrollOf(DependencyObject node){if(node is ScrollViewer viewer)return viewer;for(int i=0;i<VisualTreeHelper.GetChildrenCount(node);i++)if(ScrollOf(VisualTreeHelper.GetChild(node,i)) is {} found)return found;return null;}
+    void Wheel(ListBox box,MouseWheelEventArgs e){
+        if(e.Handled||e.Delta==0||ScrollOf(box) is not {} viewer||viewer.ScrollableHeight<=0)return;
+        int lines=SystemParameters.WheelScrollLines;if(lines==0)return;
+        double pixels=lines<0?viewer.ViewportHeight:Math.Max(1,lines)*30;
+        var current=viewer.VerticalOffset;double target=Math.Clamp((ReferenceEquals(wheelView,viewer)?wheelTo:current)-e.Delta*pixels/120d,0,viewer.ScrollableHeight);
+        e.Handled=true;
+        if(!k.Motion){StopWheel();viewer.ScrollToVerticalOffset(target);return;}
+        wheelView=viewer;wheelFrom=current;wheelTo=target;wheelStart=Environment.TickCount64;wheelTimer.Start();
+    }
+    void WheelFrame(){
+        if(wheelView is not {} viewer){StopWheel();return;}
+        double t=Math.Clamp((Environment.TickCount64-wheelStart)/120d,0,1);
+        viewer.ScrollToVerticalOffset(Math.Clamp(wheelFrom+(wheelTo-wheelFrom)*(1-Math.Pow(1-t,3)),0,viewer.ScrollableHeight));
+        if(t>=1)StopWheel();
+    }
     void Highlight(bool over){
+        if(highlighted==over)return;highlighted=over;
         target.Background=over?k.Selection:k.ContentPlate;target.BorderBrush=over?k.Accent:k.Edge;
         targetTitle.Text=over?"Отпустите, чтобы добавить":"Перетащите сюда файлы";
         if(compactShell!=null){if(over)CancelCompactClear();compactShell.BorderBrush=over?k.Accent:k.Edge;compactCount.Text=over?"Отпустите файл":CompactHeading();}
     }
-    internal bool EligibleEdgeDrop(IDataObject data,DragDropEffects allowed)=>Shelf.Effect(allowed)==DragDropEffects.Copy&&Model.Items.Count<Shelf.Limit&&
-        Shelf.Paths(data).Take(Shelf.Limit*2).Any(path=>Shelf.Local(path) is {} p&&profile.UserItem(p)&&!Model.Items.Any(item=>Shelf.Match.Equals(p,item.Path))&&Shelf.Available(Shelf.Status(p)));
+    IncomingBatch Batch(IDataObject data,bool fresh){
+        if(fresh||!ReferenceEquals(data,dragData)){
+            var raw=Shelf.Paths(data);dragTotal=raw.Length;dragPaths=raw.Take(Shelf.Limit*2).ToArray();dragData=data;
+        }
+        return new(dragPaths,dragTotal,Model.Items.Select(i=>i.Path).ToArray());
+    }
+    internal bool EligibleEdgeDrop(IDataObject data,DragDropEffects allowed)=>Shelf.Effect(allowed)==DragDropEffects.Copy&&
+        Model.Items.Count<Shelf.Limit&&incoming.Hover(Batch(data,false),demo!=null||compositionReviewLook!=null);
     internal DragDropEffects HoverEffect(IDataObject data,DragDropEffects allowed)=>!dragging&&EligibleEdgeDrop(data,allowed)?DragDropEffects.Copy:DragDropEffects.None;
     internal bool TryExpandForDrop(IDataObject data,DragDropEffects allowed){
         if(!Edge.Enabled||Edge.Expanded||HoverEffect(data,allowed)!=DragDropEffects.Copy)return false;
         Edge.OpenByDrag();ScheduleEdge();Present();return true;
     }
+    DragDropEffects PreviewIncoming(IDataObject data,DragDropEffects allowed){
+        var effect=HoverEffect(data,allowed);
+        if(Edge.Enabled&&!Edge.Expanded&&effect==DragDropEffects.Copy){Edge.OpenByDrag();ScheduleEdge();Present();}
+        if(Edge.Enabled){Edge.Cancel();ScheduleEdge();}
+        Highlight(effect==DragDropEffects.Copy);return effect;
+    }
+    void RevisitHover(){
+        if(!closed&&activeIncoming is {} data&&!hiddenByFullscreen&&!dragging)
+            PreviewIncoming(data,activeAllowed);
+    }
+    void LeaveIncoming(){activeIncoming=dragData=null;dragPaths=[];Highlight(false);}
     void DragOverShelf(object sender,DragEventArgs e){
-        if(Edge.Enabled&&!Edge.Expanded){
-            e.Effects=TryExpandForDrop(e.Data,e.AllowedEffects)?DragDropEffects.Copy:DragDropEffects.None;
-            if(e.Effects==DragDropEffects.None){Edge.Cancel();ScheduleEdge();}
-        }else{e.Effects=HoverEffect(e.Data,e.AllowedEffects);if(Edge.Enabled){Edge.Cancel();ScheduleEdge();}}
-        Highlight(e.Effects!=DragDropEffects.None);e.Handled=true;
+        activeIncoming=e.Data;activeAllowed=e.AllowedEffects;
+        e.Effects=PreviewIncoming(e.Data,e.AllowedEffects);e.Handled=true;
     }
     void HandleDrop(object sender,DragEventArgs e){
-        Highlight(false);e.Handled=true;
-        if(Edge.Enabled&&!Edge.Expanded){
-            if(!TryExpandForDrop(e.Data,e.AllowedEffects)){e.Effects=DragDropEffects.None;return;}
-        }
-        e.Effects=CompleteIncoming(e.Data,e.AllowedEffects);
+        LeaveIncoming();e.Handled=true;e.Effects=CompleteIncoming(e.Data,e.AllowedEffects);
     }
     internal DragDropEffects CompleteIncoming(IDataObject data,DragDropEffects allowed){
         var effect=dragging?DragDropEffects.None:Receive(data,allowed);
@@ -265,8 +300,11 @@ internal sealed class ShelfWindow:Window
     }
     internal DragDropEffects Receive(IDataObject data,DragDropEffects allowed){
         if(Shelf.Effect(allowed)==DragDropEffects.None){note="Исходная программа предлагает только перенос. Файлы не добавлены.";Refresh();return DragDropEffects.None;}
-        var files=Shelf.Paths(data);int added=Model.Add(files,profile.UserItem);
-        Changed(added>0?$"Добавлено: {added}. Пропущено: {files.Length-added}.":$"Новых ссылок нет. Повторы, недоступные и нелокальные пути пропускаются (лимит {Shelf.Limit}).",added!=0);
+        var current=Batch(data,true);var checkedPaths=incoming.Drop(current);dragData=null;dragPaths=[];
+        if(checkedPaths==null){Changed("Не удалось быстро проверить пути. Повторите перетаскивание меньшей группы файлов.",dirty:false);return DragDropEffects.None;}
+        int added=0;var seen=Model.Items.Select(e=>e.Path).ToHashSet(Shelf.Match);
+        foreach(var path in checkedPaths)if(Model.Items.Count<Shelf.Limit&&profile.UserItem(path)&&seen.Add(path)){Model.Items.Add(new(path));added++;}
+        Changed(added>0?$"Добавлено: {added}. Пропущено: {current.Total-added}.":$"Новых ссылок нет. Повторы, недоступные и нелокальные пути пропускаются (лимит {Shelf.Limit}).",added!=0);
         return added>0?DragDropEffects.Copy:DragDropEffects.None;
     }
     internal DataObject? SelectedPayload(ListBox origin)=>ReferenceEquals(origin,list)||ReferenceEquals(origin,compactList)?
@@ -291,7 +329,7 @@ internal sealed class ShelfWindow:Window
     void EnableActions(){
         var selection=list.SelectedItems.Cast<ListBoxItem>().Select(i=>(string)i.Tag).ToHashSet(Shelf.Match);bool any=selection.Count!=0;
         pin.IsEnabled=remove.IsEnabled=any;string caption=any&&Model.Items.Where(e=>selection.Contains(e.Path)).All(e=>e.Pinned)?"Открепить":"Закрепить";
-        Caption(pin,caption);clear.IsEnabled=Model.Items.Count!=0;
+        CaptionIfChanged(pin,caption);clear.IsEnabled=Model.Items.Count!=0;
     }
     void Caption(Button b,string text){b.Content=k.Label(text,13,k.Text,500);AutomationProperties.SetName(b,text);}
     string CompactHeading()=>compactConfirming?"Все, включая ★?":compactClearFailed?"Ошибка очистки":Model.Items.Count==0?"Перетащите файлы":$"Glass Drop · {Model.Items.Count}";
@@ -332,24 +370,79 @@ internal sealed class ShelfWindow:Window
         }
         Model.Clear();Changed("Полка очищена. Файлы остались на диске.",dirty:false);Present();
     }
-    internal void Refresh(string[]? desired=null){
-        var selected=(desired??Selection()).ToHashSet(Shelf.Match);list.Items.Clear();compactList.Items.Clear();
-        foreach(var entry in Model.Items){
-            var state=Shelf.Status(entry.Path);string name=Path.GetFileName(entry.Path);if(name.Length==0)name=entry.Path;
-            string kind=state switch{ShelfState.File=>"Файл",ShelfState.Folder=>"Папка",ShelfState.Missing=>"Не найден",_=>"Недоступен"};
-            var end=k.Label((entry.Pinned?"★  ":"")+kind,12,Shelf.Available(state)?k.Text:k.Warning,550);
-            string parent=Path.GetDirectoryName(entry.Path)??entry.Path;var leaf=Path.GetFileName(parent);
-            string location=leaf.Length==0?parent:"…"+Path.DirectorySeparatorChar+leaf;
-            var row=Row((28,k.Icon(state==ShelfState.Folder?"folder":Shelf.Available(state)?"file":"alert",16,k.Text)),
-                (0,Stack(k.Label(name,15,k.Text,550),k.Label(location,12,k.Text))),(-1,end));
-            var item=new ListBoxItem{Tag=entry.Path,Content=row,Padding=new(6,5,8,5),ToolTip=entry.Path,HorizontalContentAlignment=HorizontalAlignment.Stretch};
-            AutomationProperties.SetName(item,name+", "+kind+(entry.Pinned?", закреплено":""));
-            list.Items.Add(item);if(selected.Contains(entry.Path))item.IsSelected=true;
-            var compactName=k.Label(name,13,k.Text,500);compactName.TextTrimming=TextTrimming.CharacterEllipsis;
-            var smallRow=Row((22,k.Icon(state==ShelfState.Folder?"folder":Shelf.Available(state)?"file":"alert",15,Shelf.Available(state)?k.Text:k.Warning)),(0,compactName),(-1,k.Label(entry.Pinned?"★":"",11,k.Accent)));
-            var small=new ListBoxItem{Tag=entry.Path,Content=smallRow,Height=30,Padding=new(4,2,4,2),ToolTip=entry.Path,HorizontalContentAlignment=HorizontalAlignment.Stretch};
-            AutomationProperties.SetName(small,name+", "+kind+(entry.Pinned?", закреплено":""));compactList.Items.Add(small);if(selected.Contains(entry.Path))small.IsSelected=true;
+    sealed record RowPair(ListBoxItem Full,ListBoxItem Compact,Entry Entry,ShelfState State);
+    readonly Dictionary<string,RowPair> rows=new(Shelf.Match);
+    readonly Dictionary<string,ShelfState> metadata=new(Shelf.Match);
+    bool reconciling,metadataRunning,metadataAgain;
+    void CaptionIfChanged(Button button,string title){
+        if(AutomationProperties.GetName(button)!=title)Caption(button,title);
+    }
+    void ReadMetadata(){
+        if(demo!=null||compositionReviewLook!=null){ // deterministic off-screen review, fixture files only
+            metadata.Clear();foreach(var entry in Model.Items)metadata[entry.Path]=Shelf.Status(entry.Path);
+            return;
         }
-        count.Text=$"Ссылки · {Model.Items.Count}";UpdateCompactHeader();AutomationProperties.SetHelpText(edgeButton,$"Glass Drop. Ссылки: {Model.Items.Count}. Наведите для раскрытия.");hint.Text=note;Caption(clear,confirming?"Подтвердить очистку":"Очистить");Caption(save,Remember?"Запоминать: включено":"Запоминать: выключено");EnableActions();
+        if(metadataRunning){metadataAgain=true;return;}
+        var paths=Model.Items.Select(e=>e.Path).ToArray();
+        if(paths.Length==0){metadata.Clear();return;}
+        metadataRunning=true;
+        _=Task.Run(()=>paths.ToDictionary(x=>x,Shelf.Status,Shelf.Match)).ContinueWith(task=>{
+            if(Dispatcher.HasShutdownStarted)return;
+            Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(()=>{
+                metadataRunning=false;if(closed)return;
+                if(task.IsCompletedSuccessfully&&paths.SequenceEqual(Model.Items.Select(e=>e.Path),Shelf.Match)){
+                    metadata.Clear();foreach(var item in task.Result)metadata.Add(item.Key,item.Value);
+                    SyncRows();
+                }
+                if(metadataAgain){metadataAgain=false;ReadMetadata();}
+            }));
+        },TaskScheduler.Default);
+    }
+    void StyleRow(RowPair pair,Entry entry,ShelfState state){
+        string name=Path.GetFileName(entry.Path);if(name.Length==0)name=entry.Path;
+        string kind=state switch{ShelfState.File=>"Файл",ShelfState.Folder=>"Папка",ShelfState.Missing=>"Не найден",ShelfState.Checking=>"Проверяется",_=>"Недоступен"};
+        string icon=state==ShelfState.Folder?"folder":Shelf.Available(state)||state==ShelfState.Checking?"file":"alert";
+        var end=k.Label((entry.Pinned?"★  ":"")+kind,12,Shelf.Available(state)||state==ShelfState.Checking?k.Text:k.Warning,550);
+        string parent=Path.GetDirectoryName(entry.Path)??entry.Path;var leaf=Path.GetFileName(parent);
+        string location=leaf.Length==0?parent:"…"+Path.DirectorySeparatorChar+leaf;
+        pair.Full.Content=Row((28,k.Icon(icon,16,k.Text)),(0,Stack(k.Label(name,15,k.Text,550),k.Label(location,12,k.Text))),(-1,end));
+        var compactName=k.Label(name,13,k.Text,500);compactName.TextTrimming=TextTrimming.CharacterEllipsis;
+        pair.Compact.Content=Row((22,k.Icon(icon,15,Shelf.Available(state)||state==ShelfState.Checking?k.Text:k.Warning)),(0,compactName),(-1,k.Label(entry.Pinned?"★":"",11,k.Accent)));
+        var accessible=name+", "+kind+(entry.Pinned?", закреплено":"");
+        AutomationProperties.SetName(pair.Full,accessible);AutomationProperties.SetName(pair.Compact,accessible);
+    }
+    void SyncRows(string[]? desired=null){
+        if(closed)return;
+        var selected=(desired??Selection()).ToHashSet(Shelf.Match);
+        var wanted=Model.Items.Select(entry=>entry.Path).ToHashSet(Shelf.Match);
+        reconciling=true;
+        try{
+            foreach(var key in rows.Keys.Where(key=>!wanted.Contains(key)).ToArray()){
+                var pair=rows[key];list.Items.Remove(pair.Full);compactList.Items.Remove(pair.Compact);rows.Remove(key);metadata.Remove(key);
+            }
+            int position=0;
+            foreach(var entry in Model.Items){
+                ShelfState state=metadata.TryGetValue(entry.Path,out var observed)?observed:ShelfState.Checking;
+                if(!rows.TryGetValue(entry.Path,out var pair)){
+                    pair=new(new ListBoxItem{Tag=entry.Path,Padding=new(6,5,8,5),ToolTip=entry.Path,HorizontalContentAlignment=HorizontalAlignment.Stretch},
+                        new ListBoxItem{Tag=entry.Path,Height=30,Padding=new(4,2,4,2),ToolTip=entry.Path,HorizontalContentAlignment=HorizontalAlignment.Stretch},entry,state);
+                    StyleRow(pair,entry,state);rows.Add(entry.Path,pair);
+                    list.Items.Insert(position,pair.Full);compactList.Items.Insert(position,pair.Compact);
+                }else if(pair.Entry!=entry||pair.State!=state){
+                    StyleRow(pair,entry,state);rows[entry.Path]=pair with{Entry=entry,State=state};
+                }
+                // Natural shelf order: Add appends, Remove preserves order, Pin never reorders.
+                pair.Full.IsSelected=selected.Contains(entry.Path);pair.Compact.IsSelected=pair.Full.IsSelected;
+                position++;
+            }
+        }finally{reconciling=false;}
+        EnableActions();
+    }
+    internal void Refresh(string[]? desired=null){
+        ReadMetadata();SyncRows(desired);
+        count.Text=$"Ссылки · {Model.Items.Count}";UpdateCompactHeader();
+        AutomationProperties.SetHelpText(edgeButton,$"Glass Drop. Ссылки: {Model.Items.Count}. Наведите для раскрытия.");
+        hint.Text=note;CaptionIfChanged(clear,confirming?"Подтвердить очистку":"Очистить");
+        CaptionIfChanged(save,Remember?"Запоминать: включено":"Запоминать: выключено");
     }
 }

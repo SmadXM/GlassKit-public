@@ -2,10 +2,10 @@ namespace GlassKit.Hub;
 sealed partial class Hub
 {
     // At most one request in flight. A drag replaces the pending target.
-    (LinkOptions Link,int Pid)? pendingDock;
+    (LinkOptions Link,LinkOptions Baseline,int Pid)? pendingDock;
     bool sendingDock;
-    async void UpdateDock(LinkOptions link,int pid){
-        pendingDock=(link,pid);
+    async void UpdateDock(LinkOptions link,LinkOptions baseline,int pid){
+        pendingDock=(link,pendingDock is {} queued&&queued.Pid==pid?queued.Baseline:baseline,pid);
         if(sendingDock)return;
         sendingDock=true;
         try{
@@ -14,12 +14,12 @@ sealed partial class Hub
                 if(closed)return;
                 var target=pendingDock.Value;
                 pendingDock=null;
-                var reply=await ModuleControl.Ask("Dock","taskbar",target.Link);
-                if(reply.Pid==target.Pid&&reply.Link?.Bar is {} confirmed&&target.Link.Bar is {} requested&&confirmed.CenterPinHotkey!=requested.CenterPinHotkey){
+                var reply=await ModuleControl.Ask("Dock","taskbar",target.Link,target.Baseline);
+                if(reply.Pid==target.Pid&&reply.Link?.Bar is {} confirmed&&target.Link.Bar is {} requested&&target.Baseline.Bar?.CenterPinHotkey!=requested.CenterPinHotkey&&confirmed.CenterPinHotkey!=requested.CenterPinHotkey){
                     modules["Dock"]=modules["Dock"] with{Reply=reply};
                     throw new IOException("Сочетание для центрального Dock занято. Выберите другое в настройках.");
                 }
-                if(reply.Pid!=target.Pid||reply.Link?.Bar!=target.Link.Bar)
+                if(reply.Pid!=target.Pid||reply.Link?.Bar is not {} actual||target.Baseline.Bar is not {} previous||target.Link.Bar is not {} wanted||!SettingsTransaction.Confirmed(actual,previous,wanted))
                     throw new IOException("Dock не подтвердил изменение настроек.");
                 modules["Dock"]=modules["Dock"] with{Reply=reply};
             }
@@ -42,8 +42,28 @@ sealed partial class Hub
             return panel;
         }
         void Send(BarPlan next){
-            bar=next;
-            UpdateDock(link with{Bar=next},dock.Pid);
+            var previous=bar;bar=next;
+            UpdateDock(link with{Bar=next},link with{Bar=previous},dock.Pid);
+        }
+        if(version>=new Version(0,4,23)){
+            var selector=ShellModeSelector.Choices(kit,bar.MacMode,chosen=>Run(async ()=>{
+                // A just-released slider must finish its own baseline patch first.
+                while(sendingDock&&!closed)await Task.Delay(20);
+                if(closed)return;
+                var reply=await ShellModeSelector.Change(dock.Pid,chosen,(command,target,baseline)=>
+                    ModuleControl.Ask("Dock",command,target,baseline,dock.Pid));
+                if(!closed&&modules.TryGetValue("Dock",out var prior)&&prior.Pid==reply.Pid)
+                    modules["Dock"]=prior with{Reply=reply};
+            }));
+            selector.IsEnabled=ShellModeSelector.Supports(dock.Reply);
+            var help=T(selector.IsEnabled?"Windows: "+ShellModeSelector.WindowsHelp+"\nmacOS: "+ShellModeSelector.MacHelp:ShellModeSelector.LegacyHelp,12,kit.Secondary);
+            help.TextWrapping=TextWrapping.Wrap;
+            var presentation=ShellModeSelector.Presentation(dock.Reply);
+            var liveMode=T(presentation.Text,12,presentation.Warning?kit.Warning:kit.Secondary);
+            liveMode.TextWrapping=TextWrapping.Wrap;
+            System.Windows.Automation.AutomationProperties.SetName(liveMode,"Фактический режим: "+presentation.Text);
+            panel.Children.Add(Box(Stack(T("Режим оболочки",16,null,600),Gap(8),selector,Gap(8),liveMode,Gap(5),help),16));
+            panel.Children.Add(Gap(12));
         }
         if(version>=new Version(0,4,11)){
             panel.Children.Add(Box(Toggle("Резервировать пространство для панели",bar.ReserveSpace,
@@ -74,8 +94,6 @@ sealed partial class Hub
                 }
             }
             if(version>=new Version(0,4,23)){
-                var mac=Toggle("Режим macOS",bar.MacMode,value=>Send(bar with{MacMode=value}));
-                mac.ToolTip=kit.Tip("Верхняя строка меню на основном мониторе; все панели скрываются в настоящем полноэкранном режиме.");
                 var keep=Toggle("Постоянно показывать центральный Dock",bar.KeepCenterVisible,value=>Send(bar with{KeepCenterVisible=value}));
                 keep.ToolTip=kit.Tip("На рабочем столе и в обычных, в том числе развёрнутых, окнах. Полноэкранные игры не перекрываются.");
                 var keys=Toggle("Клавиатура меню macOS",bar.MacKeyboardShortcuts,value=>Send(bar with{MacKeyboardShortcuts=value}));
@@ -87,7 +105,7 @@ sealed partial class Hub
                         using(clash)if(clash.WaitOne(0)){notes.Text="Некоторые сочетания уже заняты. GlassKit их не перехватывает.";notes.Foreground=kit.Warning;}
                     }
                 }catch(UnauthorizedAccessException){}
-                panel.Children.Add(Gap(8));panel.Children.Add(Box(Stack(mac,Gap(8),keep,Gap(8),keys,Gap(3),notes),16));
+                panel.Children.Add(Gap(8));panel.Children.Add(Box(Stack(keep,Gap(8),keys,Gap(3),notes),16));
             }
             if(version>=new Version(0,4,24)){
                 panel.Children.Add(Gap(12));

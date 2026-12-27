@@ -21,6 +21,22 @@ sealed partial class Center
     Forecast? weather;
     bool weatherLoading;
     int forecastRequest;
+    ContentControl? weatherSlot;
+    bool weatherSlotCompact,weatherSlotDetail;
+    UIElement MountedWeather(bool compact=false,bool details=false){
+        weatherSlotCompact=compact;weatherSlotDetail=details;
+        return weatherSlot=new ContentControl{HorizontalContentAlignment=HorizontalAlignment.Stretch,Content=WeatherContent(compact,details)};
+    }
+    UIElement WeatherContent(bool compact,bool details){
+        if(!details)return WeatherTile(compact);
+        var section=Stack();ForecastDetails(section);return section;
+    }
+    bool UpdateWeatherSlot(){
+        if(weatherSlot==null||!Children<ContentControl>(frame).Contains(weatherSlot))return false;
+        ReplaceSlot(weatherSlot,WeatherContent(weatherSlotCompact,weatherSlotDetail));
+        if(scroll.Content is StackPanel existing&&(!MacShelf||detail!=""))Fit(existing,false);
+        return true;
+    }
     static string Percent(double? value)=>value is double n?$"{n:0}%":"—";
     static string MemoryText(double? bytes)=>bytes is double n?$"{n/1073741824:0.0} ГиБ":"—";
     static string Speed(double? bytes)=>bytes is not double n?"—":n>=1000000?$"{n/1000000:0.0} МБ/с":$"{n/1000:0.0} КБ/с";
@@ -70,11 +86,11 @@ sealed partial class Center
         if(token!=epoch||pass!=forecastRequest||!opened)return;
         bool changed=!SameForecast(weather,next)||weatherLoading;
         weather=next;weatherLoading=false;
-        if(changed&&!editing&&detail is "" or "weather")DrawWidgets(false);
+        if(changed&&!editing&&detail is "" or "weather"&&!UpdateWeatherSlot())DrawWidgets(false);
     }
     void StopWidgets(){
         StopSampling();readyWatch?.Unregister(null);readyWatch=null;readySignal?.Dispose();readySignal=null;
-        bindings.Clear();histories.Clear();weather=null;weatherLoading=false;forecastRequest++;latest=new();
+        bindings.Clear();weatherSlot=null;histories.Clear();weather=null;weatherLoading=false;forecastRequest++;latest=new();
     }
     void StopSampling(){
         monitoring?.Cancel();monitoring?.Dispose();monitoring=null;
@@ -122,9 +138,9 @@ sealed partial class Center
     FrameworkElement Meter(string key,bool wide){
         var item=indicators[key];
         bool network=key=="net", capacity=item.Bar||key=="vram";
-        Brush ink=key is "gpu" or "vram"?kit.Success:kit.Accent;
+        Brush ink=key is "gpu" or "vram"?kit.Success:PanelLink;
         var title=kit.Label(item.Title,13,kit.Text,500);
-        var value=kit.Label("—",network?(wide?24:20):28,kit.Text,600);
+        var value=kit.Label("—",network?(wide?24:20):MacMode?25:28,kit.Text,600);
         var hint=kit.Label("",13,kit.Text);
         var up=kit.Label("",network?(wide?24:18):12,kit.Text,600);
         if(network&&wide&&detail!=key){
@@ -133,7 +149,7 @@ sealed partial class Center
             // remain on the device page (also available via keyboard).
             var strip=Row((22,Glyph(item.Symbol,15,ink)),(8,Gap(1)),(0,title),(-1,value),(12,Gap(1)),(-1,up));
             UIElement summary=MacMode?new Border{Padding=new(10,8,10,8),CornerRadius=new(16),
-                Background=kit.ContentPlate,BorderBrush=kit.Edge,BorderThickness=new(kit.Contrast?1:0),Child=strip}:strip;
+                Background=PanelPlate,BorderBrush=kit.Edge,BorderThickness=new(kit.Contrast?1:0),Child=strip}:strip;
             var compactButton=WidgetButton(item.Title,summary,()=>VisitWidget(key));compactButton.MinHeight=40;
             Bind(r=>{
                 value.Text=item.Value(r);up.Text="↑ "+Speed(r.Up);
@@ -142,12 +158,12 @@ sealed partial class Center
             return compactButton;
         }
         var header=Row((20,Glyph(item.Symbol,15,ink)),(8,Gap(1)),(0,title));
-        var graph=new Sparkline(Series(key),ink,kit.Track,network,capacity){Height=capacity?8:32,IsHitTestVisible=false};
+        var graph=new Sparkline(Series(key),ink,kit.Track,network,capacity){Height=capacity?8:MacMode?24:32,IsHitTestVisible=false};
         var pair=network&&wide?Row((0,value),(8,Gap(1)),(0,up)):null;
         var numbers=(UIElement?)pair??(network?Stack(value,up):value);
-        var body=Stack(header,Gap(8),numbers,Gap(4),hint,Gap(8),graph);
-        var card=new Border{Child=body,Padding=MacMode?new(10,10,10,10):new(4,8,4,8),BorderBrush=kit.Edge,
-            Background=MacMode?kit.ContentPlate:kit.Contrast?kit.Raised:Brushes.Transparent};
+        var body=Stack(header,Gap(MacMode?4:8),numbers,Gap(3),hint,Gap(MacMode?5:8),graph);
+        var card=new Border{Child=body,Padding=MacMode?new(10,8,10,8):new(4,8,4,8),BorderBrush=kit.Edge,
+            Background=MacMode?PanelPlate:kit.Contrast?kit.Raised:Brushes.Transparent};
         card.CornerRadius=new(MacMode?18:16);card.BorderThickness=new Thickness(kit.Contrast?1:0);
         var tile=detail==key?(FrameworkElement)card:WidgetButton(item.Title,card,()=>VisitWidget(key));
         Bind(r=>{
@@ -169,12 +185,13 @@ sealed partial class Center
         if(!inWidgets)return;Fit(BuildWidgetBody(),transition&&!firstFramePending);
     }
     StackPanel BuildWidgetBody(){
-        bindings.Clear();
+        ApplyPanelVisual();
+        bindings.Clear();weatherSlot=null;
         var panel=Stack();
         var heading=detail=="weather"?"Прогноз":detail!=""?indicators[detail].Title:editing?"Настройка виджетов":DateTime.Today.ToString("dddd, dd MMMM");
         var home=detail==""&&!editing;
         UIElement headline=home
-            ?Stack(kit.Label("Виджеты",26,kit.Text,600),kit.Label(heading,13,kit.Secondary))
+            ?Stack(kit.Label("Виджеты",MacMode?19:22,kit.Text,600),kit.Label(heading,13,kit.Secondary))
             :kit.Label(heading,18,kit.Text,600);
         panel.Children.Add(Row((detail==""&&!MacShelf? -1:40,detail==""&&!MacShelf?Gap(0):IconButton("Назад","\uE72B",()=>{if(!BackMacShelf())VisitWidget("");})),
             (0,headline),(-1,editing?kit.Button("Готово",()=>{editing=false;DrawWidgets();if(!reviewMode)StartSampling();},"Primary",32):
@@ -182,7 +199,7 @@ sealed partial class Center
         if(widgetError!="")panel.Children.Add(kit.Label(widgetError,12,kit.Error));
         if(editing)EditWidgets(panel);
         else if(!layout.Enabled)panel.Children.Add(Entry("\uE713","Включить виджеты в Hub",WidgetSettings));
-        else if(detail=="weather")ForecastDetails(panel);
+        else if(detail=="weather")panel.Children.Add(MountedWeather(details:true));
         else if(detail!="")MeterDetails(panel,detail);
         else{
             AppendWidgetTiles(panel);
@@ -194,20 +211,20 @@ sealed partial class Center
             string? first=null;bool systemHeading=false;
             void SystemHeading(){
                 if(systemHeading)return;
-                panel.Children.Add(Gap(8));panel.Children.Add(new Border{Height=1,Background=kit.Edge});panel.Children.Add(Gap(8));
-                panel.Children.Add(kit.Label("Система",18,kit.Text,600));systemHeading=true;
+                panel.Children.Add(Gap(6));panel.Children.Add(new Border{Height=1,Background=kit.Edge});panel.Children.Add(Gap(6));
+                panel.Children.Add(kit.Label("Система",MacMode?15:17,kit.Text,600));systemHeading=true;
             }
             void Add(UIElement view){panel.Children.Add(Gap(8));panel.Children.Add(view);}
             // Keep the configured order, including disabled hardware. A final unpaired
             // tile gets the row instead of leaving a hole before the next full-width tile.
-            UIElement Small(string key,bool rowWide)=>key=="weather"?WeatherTile(true):Meter(key,rowWide);
+            UIElement Small(string key,bool rowWide)=>key=="weather"?MountedWeather(true):Meter(key,rowWide);
             void Flush(){if(first is string only){Add(Small(only,true));first=null;}}
             foreach(var key in layout.Order.Where(layout.Has)){
                 if(key=="battery"&&!Telemetry.HasBattery)continue;
                 if(MacMode&&Width<360){
                     Flush();if(key!="weather")SystemHeading();else systemHeading=false;Add(Small(key,true));
                 }else if(layout.Wide.Contains(key)){
-                    Flush();if(key!="weather")SystemHeading();else systemHeading=false;Add(key=="weather"?WeatherTile():Meter(key,true));
+                    Flush();if(key!="weather")SystemHeading();else systemHeading=false;Add(key=="weather"?MountedWeather():Meter(key,true));
                 }else if(first is null){if(key!="weather")SystemHeading();first=key;}
                 else{Add(Row((0,Small(first,false)),(8,Gap(1)),(0,Small(key,false))));first=null;}
             }
@@ -221,7 +238,7 @@ sealed partial class Center
     }
     void SaveWidgets(WidgetOptions next){
         try{
-            next.Save(SharedLook.Root);layout=next;widgetError="";
+            layout=next.Save(SharedLook.Root,layout);widgetError="";
             CenterLink.Signal(CenterLink.WidgetChange);LoadForecast();
             if(!editing){latest=new();histories.Clear();StartSampling();}
         }catch(Exception){widgetError="Не удалось сохранить настройки";}

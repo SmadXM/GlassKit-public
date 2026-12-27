@@ -94,17 +94,18 @@ sealed partial class Center
     }
     UIElement PlayerSection(ImageSource? artwork,string title,string by,Button prev,Button play,Button next,
         Button? pickSource,GlassSlider? seek,double elapsed,double duration){
-        var cover=new Border{Width=54,Height=54,CornerRadius=new(12),Background=kit.CardFill,BorderBrush=kit.Edge,BorderThickness=new(kit.Contrast?1:0)};
+        int coverSize=MacMode?44:50;
+        var cover=new Border{Width=coverSize,Height=coverSize,CornerRadius=new(12),Background=kit.CardFill,BorderBrush=kit.Edge,BorderThickness=new(kit.Contrast?1:0)};
         if(artwork!=null)cover.Background=new ImageBrush(artwork){Stretch=Stretch.UniformToFill};
         else cover.Child=kit.Icon("music",23,kit.Accent);
-        play.Background=kit.Selection;play.BorderBrush=kit.Contrast?kit.Edge:Brushes.Transparent;
-        var id=Stack(kit.Label(title,15,null,550),Gap(4),kit.Label(by,13,kit.Text));
+        play.Background=PanelBadge;play.BorderBrush=kit.Contrast?kit.Edge:Brushes.Transparent;
+        var id=Stack(kit.Label(title,14,null,550),Gap(2),kit.Label(by,12,kit.Secondary));
         var transport=Row((32,prev),(36,play),(32,next));
-        var content=Width>=382?Row((54,cover),(16,Gap(1)),(0,id),(8,Gap(1)),(100,transport)):
-            Row((54,cover),(8,Gap(1)),(0,Stack(id,transport)));
-        var block=Stack(SectionHeading("Сейчас играет",pickSource),Gap(8),content);
+        var content=Width>=382?Row((coverSize,cover),(10,Gap(1)),(0,id),(8,Gap(1)),(100,transport)):
+            Row((coverSize,cover),(8,Gap(1)),(0,Stack(id,transport)));
+        var block=Stack(SectionHeading("Сейчас играет",pickSource),Gap(MacMode?3:6),content);
         if(seek!=null){
-            seek.Height=23;block.Children.Add(seek);
+            seek.Height=20;seek.Foreground=PanelLink;block.Children.Add(seek);
             string Clock(double t)=>$"{(int)t/60}:{(int)t%60:00}";
             block.Children.Add(Row((0,kit.Label(Clock(elapsed),12,kit.Text)),(-1,kit.Label(Clock(duration),12,kit.Text))));
         }
@@ -164,7 +165,7 @@ sealed partial class Center
         if(page=="media"){Refresh();return;}
         pendingMedia=true;QueueRefresh();
     }
-    void RefreshMediaPart(){
+    void RefreshMediaPart(bool remeasure=true){
         if(!opened||inWidgets||inNotifications)return;
         if(page=="media"){Refresh();return;}
         if(page!=""||mediaHost==null)return;
@@ -180,7 +181,7 @@ sealed partial class Center
         }
         // Re-measure for the provider's optional seek controls without replacing
         // brightness, volume, their focus, or their captured pointer.
-        if(scroll.Content is StackPanel existing)Fit(existing,false);
+        if(remeasure&&scroll.Content is StackPanel existing)Fit(existing,false);
     }
     UIElement MediaBlock(){
         var target=session;MediaKeys keys=default;

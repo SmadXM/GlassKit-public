@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationIcon>GlassKit.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>0.9.15</Version>
+    <Version>0.9.28</Version>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../CenterLink.cs" Link="CenterLink.cs" />
